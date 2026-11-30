@@ -200,6 +200,18 @@ class ChassisLink:
         with self._lock:
             return self._busy_until(self._next_ok)
 
+    @property
+    def parked(self):
+        """车已不再被驱动，且没有未确认的停车请求。
+
+        与 `busy` 的区别是不看冷却计时：收到 STOPPED 回执后 `busy` 仍会为
+        True 直到 `cooldown_s` 结束，用它等回执会白等约 1 秒，回执稍慢还会
+        被误判成「超时」。
+        """
+        with self._lock:
+            return (not self._running and self._pending is None
+                    and self._stop_sent_at is None)
+
     def _busy_until(self, ready_at):
         return (self._running or self.clock() < ready_at
                 or self._pending is not None or self._stop_sent_at is not None)

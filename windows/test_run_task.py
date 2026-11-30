@@ -666,6 +666,66 @@ class TaskSceneTest(unittest.TestCase):
         self.assertTrue(any("异常收尾" in message for message in messages))
         link.close.assert_called_once()
 
+    def test_stop_link_reports_parked_immediately_without_waiting_for_cooldown(self):
+        """90 秒收尾不能因为冷却计时白等，也不能把已确认的停车误报成超时。"""
+        from run_task import stop_link
+        clock = Mock(return_value=1.0)
+        link = Mock(parked=True, error=None)
+        self.assertEqual(stop_link(link, clock), "已确认停车")
+        link.stop.assert_called_once()
+
+    def test_stop_link_reports_timeout_and_link_error(self):
+        from run_task import stop_link
+        # 时钟必须能推进，否则 stop_link 的轮询不会结束。
+        ticks = iter([1.0, 1.0, 2.0])
+        self.assertIn("超时", stop_link(Mock(parked=False, error=None),
+                                       lambda: next(ticks, 99.0), timeout_s=0.5))
+        ticks = iter([1.0, 1.0, 2.0])
+        broken = Mock(parked=False, error="dev disconnected")
+        self.assertIn("停车回执未到", stop_link(broken, lambda: next(ticks, 99.0), timeout_s=0.5))
+
+    def test_invalid_policy_target_holds_instead_of_ending_the_run(self):
+        """策略给出越界指令时降级为 HOLD，不能冒到顶层把整局结束。"""
+        policy = Mock(valid=True, phase="clusters_push", reason="", route=None,
+                      short_motion=False, stage="clusters", complete=False)
+        policy.step.return_value = (200, 0, 0)       # 三轴绝对值之和超过 100
+        link = Mock(ready=True, error=None, busy=False, stream_outputs=(), connect_timeout_s=8.)
+        link.start = Mock()
+        link.stream.side_effect = ValueError("连续混控目标必须非零，三轴绝对值之和不得超过 100")
+        with patch("run_task.print") as report:
+            self.run_with_pwm_target(short=False, policy=policy, link_override=link,
+                                     run_for=5.0)
+        # 整局没有因为异常退出（否则 run_with_pwm_target 里的 assertEqual(…, 0) 会失败）。
+        messages = [event.args[0] for event in report.call_args_list]
+        self.assertTrue(any("指令被拒绝" in message and "不得超过 100" in message
+                            for message in messages))
+        self.assertTrue(any("策略指令越界" in message for message in messages))
+
+    def test_done_stage_reports_cleared_field_in_the_window(self):
+        """己方红块清完后窗口要明确说「已清完」，不能让人误以为卡住。"""
+        policy = Mock(valid=True, phase="done", reason="己方红块已清完", route=None,
+                      short_motion=False, stage="done", complete=True)
+        policy.step.return_value = (0, 0, 0)
+        with patch("run_task.print") as report:
+            self.run_with_pwm_target(short=False, policy=policy, run_for=5.0)
+        messages = [event.args[0] for event in report.call_args_list]
+        self.assertTrue(any("己方红块已清完" in message and "等待 90 秒计时结束" in message
+                            for message in messages))
+
+    def test_pause_cost_is_measured_and_reported_at_the_end(self):
+        """暂停次数与累计停驶时长要进日志，90 秒收尾时汇总。"""
+        policy = Mock(valid=True, phase="wall_push", reason="", route=None, short_motion=False,
+                      stage="wall")
+        policy.step.return_value = (67, 3, -4)
+        with patch("run_task.print") as report:
+            self.run_with_pwm_target(short=False, transient_loss=True, policy=policy,
+                                     auto_resume=True, run_for=95.0)
+        messages = [event.args[0] for event in report.call_args_list]
+        self.assertTrue(any("本次为第 1 次暂停" in message for message in messages))
+        self.assertTrue(any("本次暂停" in message and "累计暂停" in message for message in messages))
+        self.assertTrue(any("90 秒到时" in message and "累计停驶" in message
+                            and "%" in message for message in messages))
+
     def run_with_pwm_target(self, *, short, transient_loss=False, policy=None,
                             auto_resume=False, flapping=False, links=None, link_drop_at=None,
                             diagnostics=None, run_for=None, link_override=None):
@@ -694,13 +754,13 @@ class TaskSceneTest(unittest.TestCase):
         else:
             replacement_link = None
             chassis_side_effect = None
-        if auto_resume:
-            # 只按一次空格发车；之后掉帧、恢复都不再按键，全靠自动恢复。
-            keys = iter((-1, -1, ord(" "), -1, -1) + (-1,) * 300 + (27,))
-        elif run_for is not None:
+        if run_for is not None:
             # 只按一次空格发车，之后一直不按键，让 90 秒自然到时。
             # 每次循环 0.03 s，所以按键序列要够长（90 s 约 3000 帧）。
             keys = iter((-1, -1, ord(" ")) + (-1,) * 8000 + (27,))
+        elif auto_resume:
+            # 只按一次空格发车；之后掉帧、恢复都不再按键，全靠自动恢复。
+            keys = iter((-1, -1, ord(" "), -1, -1) + (-1,) * 300 + (27,))
         elif link_drop_at is not None:
             # 只按一次空格发车；断线后不按 R，仍要自动重连并自动恢复。
             keys = iter((-1, -1, ord(" ")) + (-1,) * 900 + (27,))
@@ -720,10 +780,6 @@ class TaskSceneTest(unittest.TestCase):
                 dropped.dropped = True
                 dropped.error = "设备超过 2.5 s 无应答，已放弃控制"
                 dropped.ready = False
-            # 90 秒场景要求车一直在跑：每帧都给一帧新鲜画面。
-            if run_for is not None:
-                vision.display_latest = ({**scene, "stamp": clock.return_value}, frame, "valid")
-                return next(keys)
             if transient_loss and 1.11 < clock.return_value < 1.14:
                 vision.display_latest = ({**scene, "stamp": clock.return_value, "valid": False,
                                           "robot": None, "red_count": 2}, frame, f"ID {TAG_ID}: no_marker")

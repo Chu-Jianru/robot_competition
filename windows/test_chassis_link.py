@@ -592,6 +592,24 @@ class ChassisLinkTest(unittest.TestCase):
         finally:
             link.close()
 
+    def test_parked_ignores_the_cooldown_after_the_stop_receipt(self):
+        """parked 只看「是否还在动/有未确认停车」，不含冷却；busy 才含冷却。"""
+        now = [1.]
+        link = ChassisLink("FAKE", clock=lambda: now[0], strict=True)
+        peer = FakeFirmware()
+        link._device = peer
+        link._phase = "CAPS"
+        link._handle_line(CHASSIS_CAPS, now[0])
+        link._handle_line("LAYOUT CONFIGURED=1 ORDER=ADBC SIGNS=1,1,1,1 TYPE=X", now[0])
+        link._handle_line("STOPPED ALL", now[0])
+        self.assertTrue(link.ready)
+        link.stop()
+        link._service(now[0])
+        self.assertFalse(link.parked)          # STOP 已发出，回执未到
+        link._handle_line("STOPPED command", now[0])
+        self.assertTrue(link.parked)           # 回执到了，可以立刻认定停车
+        self.assertTrue(link.busy)             # 但冷却仍在计时
+
     def test_bad_values_raise(self):
         link, _ = self.make_link()
         with self.assertRaises(ValueError):

@@ -46,8 +46,20 @@ AUTO_RETRIES = 8
 # 暂停后条件自行满足时自动恢复，不再等人工按空格；留一小段沉降时间，
 # 避免刚恢复就抢在停车回执和稳定位姿之前发车。
 AUTO_RESUME_DELAY_S = 0.5
+# 恢复前要求连续稳定帧数。每帧约 33 ms（30 Hz）。它发生在停车冷却期内，
+# 通常不单独拖长恢复时间；调小会在位姿抖动时带偏起步方向，不建议动。
+STABLE_FRAMES = 3
 # 90 秒到点后的收尾：显式停车并等回执，超时不阻塞退出。
 FINISH_STOP_TIMEOUT_S = 1.5
+# 一次「暂停 → 自动恢复」的固定时间成本（秒），仅供估算和日志，不参与判断。
+# 真实链路里这些项是相互重叠的，取最长者而非求和：
+#   停车冷却 cooldown_s(1.05)：固件要求 STOP 后至少隔这么久才接受新动作，期间
+#     link.busy 为 True，ready 不可能成立 —— 这是真正的下限；
+#   稳定帧 STABLE_FRAMES × 33 ms 与沉降 AUTO_RESUME_DELAY_S 都在冷却期内完成；
+#   恢复后策略还要 retry_at(0.18) 才能重新选路，发生在恢复之后。
+# 所以恢复到「可以重新出发」≈ 1.05 + 0.18 ≈ 1.23 s，再出第一条指令还要多几帧。
+# 画面抖一次就花掉这么久；90 秒内每抖 5 次约损失 7% 比赛时间。
+PAUSE_COST_S = 1.05 + .18
 
 
 class TaskState(str, Enum):
@@ -637,7 +649,7 @@ def stop_link(link, clock, *, timeout_s=FINISH_STOP_TIMEOUT_S):
         return f"停车请求失败：{error}"
     deadline = clock() + timeout_s
     while clock() < deadline:
-        if not link.busy:
+        if link.parked:
             return "已确认停车"
         if link.error:
             return f"停车回执未到：{link.error}"
@@ -668,6 +680,10 @@ def run(args, calib, drive):
     auto_resumes = 0
     resumed_at = 0.0
     exhausted_notice = False
+    # 暂停成本统计：次数、上次暂停时刻、累计停驶时长，写进控制台和诊断日志。
+    pause_count = 0
+    paused_at = 0.0
+    paused_total = 0.0
     state = TaskState.WAITING
     state_note = "等待画面与底盘"
     last_state = None
@@ -771,8 +787,12 @@ def run(args, calib, drive):
                 policy.drop_route(now, f"暂停保留 {policy.stage} 阶段，恢复后按新画面继续")
                 pause_reason = " ".join(part for part in (visual_detail, link_detail) if part)
                 event = "任务已暂停并请求停车" if link else "策略预览已暂停"
-                print(f"{event} · {pause_reason}（已保留 {policy.stage} 阶段，恢复时不重做）", flush=True)
-                diagnostics.add(now, event, scene, rejected=vision.rejected_label, detail=pause_reason)
+                pause_count += 1
+                paused_at = now
+                print(f"{event} · {pause_reason}（已保留 {policy.stage} 阶段，恢复时不重做；"
+                      f"本次为第 {pause_count} 次暂停，恢复至少需 {PAUSE_COST_S:.2f} s）", flush=True)
+                diagnostics.add(now, event, scene, rejected=vision.rejected_label,
+                                detail=f"{pause_reason} | 第 {pause_count} 次暂停")
                 # Require fresh observations after the stop before re-arming.
                 last_scene = scene
                 resume_at = None
@@ -798,29 +818,37 @@ def run(args, calib, drive):
             if not valid:
                 stable = 0
             usable = valid and now - scene["stamp"] < MAX_AGE - STREAM_RESERVE
-            ready = usable and stable >= 3 and (link is None or not link_problem and link.ready and not link.busy)
+            ready = usable and stable >= STABLE_FRAMES and (link is None or not link_problem and link.ready and not link.busy)
             # 比赛期间无人干预：暂停后条件自行恢复就自己继续，不再等人工按空格。
             # auto_resumes 防止「恢复→再掉→再恢复」无限抖动；连跑满 3 秒才清零。
             if running and started is not None and now - resumed_at > 3.:
                 auto_resumes = 0
             exhausted = auto_resumes >= AUTO_RETRIES
-            if paused and ready and started is not None and not exhausted:
+            # 沉降计时从「刚暂停」开始算，而不是等底盘就绪后才开始：
+            # 停车后的冷却（1.05 s）本来就保证车已停稳，两者可以重叠，
+            # 否则每次恢复都要多等 0.5 s，一局抖动几次就吃掉几秒。
+            if paused and not exhausted:
                 if resume_at is None:
                     resume_at = now + AUTO_RESUME_DELAY_S
-                elif now >= resume_at and started + DURATION > now:
+                if ready and now >= resume_at and started + DURATION > now:
                     resume_at = None
                     paused = False
                     auto_resumes += 1
                     resumed_at = now
                     exhausted_notice = False
                     policy.start_time = started      # 原 90 秒计时继续，不重置
+                    lost = now - paused_at
+                    paused_total += lost
                     message = (f"自动恢复（第 {auto_resumes}/{AUTO_RETRIES} 次）· 沿用 "
                                f"{policy.stage} 阶段，按当前位姿重新选路，继续原 90 秒计时")
-                    print(message, flush=True)
-                    diagnostics.add(now, message, scene, rejected=vision.rejected_label)
+                    print(f"{message}。本次暂停 {lost:.2f} s"
+                          f"（估算下限 {PAUSE_COST_S:.2f} s），累计暂停 {paused_total:.1f} s", flush=True)
+                    diagnostics.add(now, message, scene, rejected=vision.rejected_label,
+                                    detail=f"本次暂停 {lost:.2f}s，累计 {paused_total:.1f}s，"
+                                           f"共 {pause_count} 次")
                     running = True
                     set_state(TaskState.STARTING, "自动恢复，等新帧递出指令", scene)
-            elif not ready:
+            elif not paused:
                 resume_at = None
             elif exhausted and paused and not exhausted_notice:
                 # 每个「用尽」周期只提示一次，避免每帧重复刷屏。
@@ -834,9 +862,12 @@ def run(args, calib, drive):
                 # 90 秒到点：显式进入 FINISHED，主动停车并有界等待回执，
                 # 不能只靠 finally 里 close() 写一句 STOP（链路已断时看不出是谁停的）。
                 set_state(TaskState.FINISHED, "90 秒到时", scene)
-                message = "90 秒到时，停车"
+                message = (f"90 秒到时，停车 · 暂停 {pause_count} 次、累计停驶 {paused_total:.1f} s"
+                           f"（占 {100 * paused_total / DURATION:.0f}%），"
+                           f"每次估算下限 {PAUSE_COST_S:.2f} s")
                 print(message, flush=True)
-                diagnostics.add(now, message, scene)
+                diagnostics.add(now, message, scene,
+                                detail=f"pause_count={pause_count} paused_total_s={paused_total:.2f}")
                 if link:
                     verdict = stop_link(link, clock,
                                         timeout_s=min(FINISH_STOP_TIMEOUT_S,
@@ -908,13 +939,24 @@ def run(args, calib, drive):
                     elif short and scene["stamp"] == last_short_frame:
                         # A short drive can only continue when a new frame confirms clearance.
                         motion_label = " | WAIT: short drive needs new frame"
-                    elif link.stream(*command, valid_until=end):
-                        queued_output = command
-                        queued_short = short
-                        if short:
-                            last_short_frame = scene["stamp"]
                     else:
-                        motion_label = " | WAIT: PWM stream"
+                        try:
+                            accepted = link.stream(*command, valid_until=end)
+                        except ValueError as error:
+                            # 策略给出越界目标（非整数、超限、轮占空比不足）属于
+                            # 本帧指令问题，降级为 HOLD 等下一帧重新规划；不能让它
+                            # 冒到顶层异常把整局结束。诊断日志保留原始指令和原因。
+                            accepted = False
+                            motion_label = " | HOLD: invalid target"
+                            diagnostics.add(after_plan, f"指令被拒绝 | {command} | {error}", scene)
+                            print(f"指令被拒绝，本帧按住不发 | {command} | {error}", flush=True)
+                        if accepted:
+                            queued_output = command
+                            queued_short = short
+                            if short:
+                                last_short_frame = scene["stamp"]
+                        elif not motion_label:
+                            motion_label = " | WAIT: PWM stream"
                 # STARTING 表示已获准出发但还没递出自己的指令；一旦真的下发就算运行。
                 if queued_output is not None:
                     set_state(TaskState.RUNNING, f"{policy.stage}/{policy.phase}", scene)
@@ -924,8 +966,13 @@ def run(args, calib, drive):
             status = f"{policy.phase} | {policy.reason}{motion_label}" if running else label
             if running:
                 notice = f"{'自主任务' if link else '策略预览'}运行中 · {policy.reason or policy.phase}"
-                if motion_label == " | HOLD: motion safety":
+                if policy.complete:
+                    notice = (f"{'自主任务' if link else '策略预览'}· 己方红块已清完，"
+                              f"停止清扫，等待 90 秒计时结束（Q / Esc 可提前结束）")
+                elif motion_label == " | HOLD: motion safety":
                     notice += " · 净空检查拦截了运动指令。"
+                elif motion_label == " | HOLD: invalid target":
+                    notice += " · 策略指令越界，本帧按住不发，下一帧重新规划。"
             elif ready:
                 if paused:
                     readiness = "画面和底盘已就绪" if link else "画面已就绪"
@@ -1028,12 +1075,22 @@ def run(args, calib, drive):
                     started = now if started is None else started
                     paused = False
                     resume_at = None
+                    # 人工恢复后重新给自动恢复次数配额，否则「用尽」后即使手动
+                    # 救回来，下一次掉线也不会再自动继续。
+                    auto_resumes = 0
+                    resumed_at = now
+                    exhausted_notice = False
                     policy.start_time = started
                     color = "蓝区" if vision.home_side == "blue" else "黄区"
                     mode = "任务" if link else "预览"
-                    message = (f"{mode}恢复 · 沿用 {policy.stage} 阶段，按当前位姿重新选路，"
-                               f"继续原 90 秒计时" if resuming
-                               else f"{mode}开始，己方为{color}，90 秒计时")
+                    if resuming:
+                        lost = now - paused_at
+                        paused_total += lost
+                        message = (f"{mode}手动恢复 · 沿用 {policy.stage} 阶段，按当前位姿重新选路，"
+                                   f"继续原 90 秒计时。本次暂停 {lost:.2f} s，"
+                                   f"累计暂停 {paused_total:.1f} s（共 {pause_count} 次）")
+                    else:
+                        message = f"{mode}开始，己方为{color}，90 秒计时"
                     set_state(TaskState.STARTING, "已获准出发，等新帧递出指令", scene)
                 else:
                     reason = "启动条件在按键后发生变化，等待稳定新画面及底盘就绪。" if ready else notice
