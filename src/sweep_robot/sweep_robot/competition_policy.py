@@ -38,6 +38,10 @@ class Object:
     vy: float = 0.0
     kind: str = 'block'
     still_for: float = 0.0
+    # 障碍物轮廓的朝向（弧度，0 表示与世界 x 轴对齐）。只用于可视化：
+    # 车体通常是斜着停的，按轴对齐框画出来会明显偏离实际轮廓。
+    # 路径与安全计算仍用 hx/hy 这对轴对齐半宽高，行为不变。
+    angle: float = 0.0
 
 
 def gap(point: Point, obj: Object, margin_x=None, margin_y=None):
@@ -558,7 +562,7 @@ class CompetitionPolicy:
             self.abort(now,'横穿空档等待超时，重新选择车道')
         return True
 
-    def safe(self, cmd, now, escape_push=False, *, check_obstacles=True):
+    def safe(self, cmd, now, escape_push=False, *, check_obstacles=True, check_blocks=True):
         if self.pose is None: return False
         x, y, yaw = self.pose
         vx, vy, wz = cmd
@@ -569,6 +573,7 @@ class CompetitionPolicy:
         dumping=vx<-.05 and abs(vy)<=.4*abs(vx) and abs(wz)<.25
         horizon = max(0.16, math.hypot(vx, vy) / 1.3 + 0.10)
         obstacles = self.forecast_obstacles() if check_obstacles else ()
+        blocks = self.blocks if check_blocks else ()
         for t in (0.05, horizon / 2, horizon):
             c, s = math.cos(yaw), math.sin(yaw)
             px, py = x + (c * vx - s * vy) * t, y + (s * vx + c * vy) * t
@@ -580,7 +585,7 @@ class CompetitionPolicy:
                 old_violation = max(0, west-x,x-.515) + max(0, -0.548 - y, y - 0.505)
                 violation = max(0, west-px,px-.515) + max(0, -0.548 - py, py - 0.505)
                 if violation >= old_violation: return False
-            for o in self.blocks:
+            for o in blocks:
                 dx, dy = o.x - x, o.y - y
                 forward, left = c * dx + s * dy, -s * dx + c * dy
                 captured=-.045<=forward<=.055 and abs(left)<=.035

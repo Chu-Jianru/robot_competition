@@ -11,6 +11,7 @@ import cv2
 import numpy as np
 
 from chassis_link import ChassisError
+from vision_status import show_status_title, vision_wait_reason
 
 
 WINDOW = "Drive calibration | SPACE start | Q / Esc stop"
@@ -161,8 +162,10 @@ def fit_gains(samples):
 
 def stationary_counts(vision, link, pose, max_age):
     counts = link.encoder_snapshot()
-    scene = vision.latest[0]
-    if not scene["valid"] or time.monotonic() - scene["stamp"] >= max_age:
+    snapshot = getattr(vision, "display_latest", vision.latest)
+    scene = snapshot[0] if snapshot is not None else None
+    if (scene is None or not scene["valid"] or vision.error or vision.camera.error
+            or time.monotonic() - scene["stamp"] >= max_age):
         raise RuntimeError("读取编码器时失去有效位姿，请重试")
     x, y, turn = between(pose, Pose.from_scene(scene))
     if math.hypot(x, y) > .005 or abs(turn) > math.radians(2.5):
@@ -309,7 +312,6 @@ def measure_drive(vision, link, layout, max_age, stream_reserve, *, check_obstac
     state = "waiting"
     last_scene = None
     entered = time.monotonic()
-    first = entered
     saved_start = None
     before = None
     stop_motion = stop_age = None
@@ -323,22 +325,40 @@ def measure_drive(vision, link, layout, max_age, stream_reserve, *, check_obstac
     camera = vision.camera
     blank = np.zeros((480, 480, 3), dtype=np.uint8)
     shown_frame = shown_overlay = None
+    last_notice = None
     obstacle_images = None
     try:
         camera.start()
         vision.thread.start()
         link.start()
+        connect_timeout = getattr(link, "connect_timeout_s", 8.)
+        connect_deadline = time.monotonic() + connect_timeout
         cv2.namedWindow(WINDOW, cv2.WINDOW_NORMAL)
         cv2.resizeWindow(WINDOW, 650, 650)
         while True:
-            if link.error:
-                raise ChassisError(link.error)
-            if vision.error or camera.error:
-                raise RuntimeError(vision.error or camera.error)
-            scene, frame, vision_label = vision.latest or (None, blank, "未收到手机画面")
+            vision_problem = vision.error or camera.error
+            link_problem = link.error
             now = time.monotonic()
+            if link.ready:
+                connect_deadline = None
+            elif not link_problem and connect_deadline is not None and now >= connect_deadline:
+                link_problem = str(link.connection_timeout(connect_timeout))
+            scene, frame, vision_label = vision.latest or (None, blank, "未收到手机画面")
+            display_snapshot = getattr(vision, "display_latest", None)
+            if display_snapshot is not None:
+                _, frame, vision_label = display_snapshot
+            if vision_problem:
+                vision_label = str(vision_problem)
             age = now - scene["stamp"] if scene is not None else math.inf
-            valid = scene is not None and scene["valid"] and 0 <= age < max_age
+            valid = (not vision_problem and scene is not None and scene["valid"] and 0 <= age < max_age
+                     and (display_snapshot is None or display_snapshot[0]["valid"]))
+            if state != "waiting" and (link_problem or not link.ready):
+                link.stop()
+                print(f"标定链路中断 · {link_problem or '底盘失去就绪状态'}。"
+                      "已结束本次测量并请求停车，保留旧标定和识别窗口。", flush=True)
+                state, entered, index = "waiting", now, 0
+                gains = [[], [], []]
+                history.clear()
             pose = Pose.from_scene(scene) if valid else None
             frame_gap = None
             if valid and scene is not last_scene:
@@ -383,7 +403,44 @@ def measure_drive(vision, link, layout, max_age, stream_reserve, *, check_obstac
                     label = waiting[0]
                 elif state == "waiting":
                     label = "READY | SPACE to start"
-            ready = waiting is None
+            if link_problem:
+                label = "Bluetooth unavailable | Detection only"
+            ready = waiting is None and not link_problem
+            if vision.error:
+                visual_detail = f"视觉线程异常 · {vision.error}。重新打开菜单 11 可重启检测。"
+            elif camera.error:
+                visual_detail = f"手机取流异常 · {camera.error}。正在自动重连。"
+            elif not valid:
+                if scene is None and display_snapshot is None:
+                    visual_detail = vision_wait_reason("waiting for camera")
+                elif vision_label and vision_label != "vision ready":
+                    visual_detail = vision_wait_reason(vision_label, display_snapshot[0] if display_snapshot else scene)
+                else:
+                    visual_detail = vision_wait_reason("vision stale")
+            else:
+                visual_detail = ""
+            details = [visual_detail] if visual_detail else []
+            if link_problem:
+                details.append(f"底盘连接异常 · {link_problem}。重新打开菜单 11 可重连。")
+            elif not link.ready and (waiting is None or waiting[0] != "Waiting for Bluetooth"):
+                details.append("等待底盘蓝牙握手。")
+            if waiting is not None and not visual_detail and not link_problem:
+                details.append(waiting[1])
+            if state == "paused":
+                details.insert(0, f"标定暂停 · {pause_reason}。等待新画面和车辆停稳。")
+            elif state == "arming" and not details:
+                details.append("等待通讯确认后的新帧，满足条件后继续本段。")
+            elif state == "waiting" and ready:
+                details.append("标定已就绪，按空格开始。")
+            if details:
+                notice = " ".join(details)
+                if notice != last_notice:
+                    print(f"车体标定 · {notice}", flush=True)
+                    show_status_title(WINDOW, f"车体标定 | {notice}")
+                    last_notice = notice
+            elif last_notice is not None:
+                last_notice = None
+                show_status_title(WINDOW, "车体标定")
             overlay = (index, label, tuple(blocking))
             if frame is not shown_frame or overlay != shown_overlay:
                 canvas = cv2.resize(frame, (650, 650))
@@ -401,6 +458,8 @@ def measure_drive(vision, link, layout, max_age, stream_reserve, *, check_obstac
             key = cv2.waitKey(1) & 0xff
             if key in (27, ord("q"), ord("Q")) or cv2.getWindowProperty(WINDOW, cv2.WND_PROP_VISIBLE) < 1:
                 return None
+            if state == "waiting" and key == ord(" ") and not ready:
+                print(f"暂不能开始标定 · {' '.join(details)}", flush=True)
             if (state == "waiting" and key == ord(" ") and ready) or (state == "next" and ready):
                 limit, signs = link.speed_info
                 speed = max(1, limit // CALIBRATION_SPEED_DIVISOR)
@@ -449,7 +508,7 @@ def measure_drive(vision, link, layout, max_age, stream_reserve, *, check_obstac
                         timing = scene.get("vision_timing_ms")
                         if timing is not None:
                             pause_reason += f"，取帧等待 {timing[0]} ms、识别处理 {timing[1]} ms"
-                    print(f"{pause_reason}，已停车等待新画面和车辆停稳", flush=True)
+                    print(f"{pause_reason}，已请求停车，等待新画面和车辆停稳", flush=True)
                     continue
                 ready_to_move = (usable and not pending
                                  and (state == "driving" or scene["stamp"] > entered)
@@ -458,9 +517,12 @@ def measure_drive(vision, link, layout, max_age, stream_reserve, *, check_obstac
                     if state != "driving" and now - entered >= RECOVERY_LIMIT_S:
                         if pending:
                             raise RuntimeError("近车障碍候选未消失，已停止。请检查场地或灯光")
-                        if state == "paused":
-                            raise RuntimeError(f"{pause_reason}；停车后未恢复稳定的新位姿，已停止")
-                        raise RuntimeError(f"标定起步前未收到可用的新位姿（{vision_label}），未继续驱动")
+                        link.stop()
+                        print(f"未恢复稳定的新位姿（{pause_reason or vision_label}），本次标定作废。"
+                              "检测继续，恢复后可按空格重新标定。", flush=True)
+                        state, entered, index = "waiting", now, 0
+                        gains = [[], [], []]
+                        history.clear()
                     time.sleep(.025)
                     continue
                 displacement = between(saved_start, pose)
@@ -512,8 +574,7 @@ def measure_drive(vision, link, layout, max_age, stream_reserve, *, check_obstac
                     return fit_gains(gains), limit, signs
                 state, entered = "next", time.monotonic()
                 history.clear()
-            elif ((state in ("settling", "next") and now - entered > 4.) or
-                  (state == "waiting" and scene is None and now - first > 15.)):
+            elif state in ("settling", "next") and now - entered > 4.:
                 if blocking:
                     obstacle_images = scene, canvas, index + 1
                 action = f"{index + 1}/{len(DIRECTIONS)} {AXES[axis]}{'正向' if direction > 0 else '反向'}"

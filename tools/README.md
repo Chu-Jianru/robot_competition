@@ -15,8 +15,6 @@
 | `pio-core/` | PlatformIO 平台、工具链、包 | 否 |
 | `pio-build/` | 固件构建产物（`esp32dev/firmware.bin`） | 否 |
 | `pio-libdeps/` | PlatformIO 库依赖 | 否 |
-| `check-firmware-sync.ps1` | 核对工作副本与原始 zip 是否一致 | 是 |
-| `核对固件版本.cmd` | 上面脚本的双击入口 | 是 |
 | `启动新面板.cmd` | 双击启动 2026-11-02 面板 | 是 |
 
 **不要保留第二份 esptool 环境**：PlatformIO 的 `pio-core/packages/tool-esptoolpy/` 已经带 esptool 4.11，烧录和探测都用它，单独再建一个 venv 只是重复。

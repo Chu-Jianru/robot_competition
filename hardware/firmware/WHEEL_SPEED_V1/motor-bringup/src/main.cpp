@@ -31,7 +31,8 @@ constexpr uint32_t kCooldownMs = 1000;
 constexpr uint32_t kLinkTimeoutMs = 1500;
 constexpr uint32_t kHoldTimeoutMs = 250;
 constexpr uint32_t kStreamLeaseMs = 150;
-constexpr int kStreamMaxOutput = 40;
+constexpr int kStreamMaxOutput = 100;
+constexpr int kMinDriveDuty = 60;
 constexpr int kSpeedStreamMaxDuty = 80;
 constexpr uint32_t kHoldReleaseGuardMs = 60;
 // 调度使用真实经过时间，不靠 delay；修改周期时同时检查测速窗口与故障测试。
@@ -725,6 +726,13 @@ int speedStreamLimit() {
   return static_cast<int>(fminf(1000000.0f, 0.80f * calibrationData.vmax));
 }
 
+bool hasMinimumDriveDuty(const int (&output)[4]) {
+  for (const int duty : output) {
+    if (abs(duty) < kMinDriveDuty) return false;
+  }
+  return true;
+}
+
 void handleStream(const char* text, uint32_t now, bool wheelSpeed = false) {
   int32_t values[4];
   if (!parseNumbers(text, values, 4) || values[3] < 1 ||
@@ -767,6 +775,10 @@ void handleStream(const char* text, uint32_t now, bool wheelSpeed = false) {
   }
   int output[4];
   mecanum::mix(values[0], values[1], values[2], wheelLayout, output);
+  if (!hasMinimumDriveDuty(output)) {
+    reply.println("ERROR each wheel needs at least 60% PWM");
+    return;
+  }
   bool resetOutputs = !streamMotion;
   for (int i = 0; i < 4; ++i) resetOutputs |= streamWheels[i] * output[i] < 0;
   if (resetOutputs) {
@@ -910,6 +922,10 @@ void handleChassis(const char* line, uint32_t now) {
       reply.println("MANUAL_OK");
       return;
     }
+    if (!hasMinimumDriveDuty(output)) {
+      reply.println("ERROR each wheel needs at least 60% PWM");
+      return;
+    }
     if (faultLatched) { reply.println("ERROR fault latched; send STOP"); return; }
     bool sameDirection = manualMotion;
     for (int i = 0; i < 3; ++i) {
@@ -984,6 +1000,7 @@ void handleCommand(char* line, uint32_t now) {
     reply.printf("CHASSIS_HOLD_RELEASE GUARD_MS=%lu\r\n", static_cast<unsigned long>(kHoldReleaseGuardMs));
     reply.printf("CHASSIS_MANUAL LEASE_MS=%lu\r\n", static_cast<unsigned long>(kHoldTimeoutMs));
     reply.printf("CHASSIS_STREAM LEASE_MS=%lu\r\n", static_cast<unsigned long>(kStreamLeaseMs));
+    reply.printf("CHASSIS_PWM_STREAM MAX_DUTY=%d\r\n", kStreamMaxOutput);
     reply.printf("CHASSIS_SPEED_STREAM LEASE_MS=%lu\r\n", static_cast<unsigned long>(kStreamLeaseMs));
     reply.printf("CHASSIS_SPEED_PWM_MAX=%d\r\n", kSpeedStreamMaxDuty);
     reply.println("CHASSIS_CAPS API=MECANUM_V2 MIX=X UNITS=PERCENT FORWARD=UNIFIED");
@@ -1132,8 +1149,8 @@ void handleCommand(char* line, uint32_t now) {
     reply.println("JOG/WHEELS forward normalized: positive=forward, negative=backward; POLARITY reads electrical mapping");
     reply.println("CHASSIS: LAYOUT <FL/FR/RL/RR e.g.ABCD> <signs> | LAYOUT? | WHEELS A B C D ms | MECANUM forward left ccw ms");
     reply.println("CHASSIS hold: MECANUM_HOLD forward left ccw (renew within 250 ms, STOP HOLD on release)");
-    reply.println("CHASSIS manual: MECANUM_MANUAL forward left ccw (one axis; all zero stops); MECANUM_KEEP within 250 ms");
-    reply.println("CHASSIS stream: MECANUM_STREAM forward left ccw lease_ms (1..150 ms, total output <= 40); STOP cancels");
+    reply.println("CHASSIS manual: MECANUM_MANUAL forward left ccw (one axis, 60..100%; zero stops); MECANUM_KEEP within 250 ms");
+    reply.println("CHASSIS stream: MECANUM_STREAM forward left ccw lease_ms (1..150 ms; each wheel 60..100%); STOP cancels");
     reply.println("CHASSIS wheel speed: SPEED_INFO | ENC_SNAPSHOT | SPEED_STREAM forward left ccw lease_ms (counts/s)");
     reply.println("CHASSIS closed loop (needs calibration): SPEED x y z ms | SPEEDW A B C D ms");
     reply.println("CHASSIS tuning: PID <kp_milli 0..10000> <ki_milli 0..10000> <limit 10..100> | PID? | SAVE");

@@ -126,19 +126,19 @@ int main() {
   assert(startedAt == 4301);
   usb("STOP HOLD\n", 4302);
   assert(running && holdMotion);  // 正常松键仅由控制端发送；普通 STOP 仍可跨端口。
-  bt("STOP\nMECANUM_MANUAL 50 0 0\n", 4302);
+  bt("STOP\nMECANUM_MANUAL 60 0 0\n", 4302);
   assert(running && manualMotion && controlOwner == ControlPort::Bluetooth);
-  usb("MECANUM_MANUAL -50 0 0\n", 4302);
-  assert(holdAxes[0] == 50);
+  usb("MECANUM_MANUAL -60 0 0\n", 4302);
+  assert(holdAxes[0] == 60);
   SerialBT.connection(false);
   fakeNow = 4303; loop(); stopped();
   assert(!holdMotion && !manualMotion && controlOwner == ControlPort::None);
   connectBt(5000);
-  bt("MODE CHASSIS\nLAYOUT CBAD 1 1 1 1\nMECANUM_STREAM 20 5 3 150\n", 5001);
+  bt("MODE CHASSIS\nLAYOUT CBAD 1 1 1 1\nMECANUM_STREAM 68 4 4 150\n", 5001);
   assert(running && streamMotion && controlOwner == ControlPort::Bluetooth);
   usb("STOP\n", 5002); stopped();
-  bt("MECANUM_STREAM 20 5 3 150\n", 5003); stopped();
-  bt("MODE CHASSIS\nLAYOUT CBAD 1 1 1 1\nMECANUM_STREAM 20 5 3 150\n", 5004);
+  bt("MECANUM_STREAM 68 4 4 150\n", 5003); stopped();
+  bt("MODE CHASSIS\nLAYOUT CBAD 1 1 1 1\nMECANUM_STREAM 68 4 4 150\n", 5004);
   assert(running && streamMotion);
   SerialBT.connection(false);
   fakeNow = 5005; loop(); stopped();

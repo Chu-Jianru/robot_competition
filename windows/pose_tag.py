@@ -42,13 +42,22 @@ def detect(
     calib: FieldCalibration,
     tag_mm: float = 50.0,
     expected_id: int | None = TAG_ID,
-    side_tol: float = 0.15,
+    side_tol: float = 0.20,
     *,
     unique: bool = False,
+    offset: float = 0.0,
+    markers=None,
 ) -> tuple[TagPose | None, str]:
-    """返回 (位姿或 None, 原因)。原因用于日志："ok" / "no_marker" / "id_mismatch" / "side_mismatch"。"""
-    gray = view_bgr if view_bgr.ndim == 2 else cv2.cvtColor(view_bgr, cv2.COLOR_BGR2GRAY)
-    markers = detect_markers(gray, expected_id)
+    """返回 (位姿或 None, 原因)。原因用于日志："ok" / "no_marker" / "id_mismatch" / "side_mismatch"。
+
+    `offset` 是场地左上角在传入图里的像素坐标：传带边距画布（`warp_bleed`）时填
+    `calib.offset`，返回的 `center_px` / `corners_px` 始终是场地像素坐标。
+
+    `side_tol` 默认 0.20：车顶 tag 高于地面，斜视下投影边长会比标称值偏大，实测
+    场地中心约 +9%、靠墙约 +18%。门限过紧会让车一靠墙就丢失定位。
+    """
+    if markers is None:
+        markers = detect_markers(view_bgr, expected_id)
     if not markers:
         return None, "no_marker"
     matching = [m for m in markers if expected_id is None or m.tag_id == expected_id]
@@ -73,6 +82,7 @@ def detect(
     if abs(side_mm - tag_mm) / tag_mm > side_tol:
         return None, "side_mismatch"
 
+    pts = np.asarray(pts, np.float32).reshape(4, 2) - offset
     mm = calib.px_to_mm(pts)          # (4,2) 场地毫米，y 北为正
     up = mm[0] - mm[3]                # 左上 - 左下 = "上边"方向（tag 自带朝向）
     heading = math.degrees(math.atan2(float(up[1]), float(up[0]))) % 360.0

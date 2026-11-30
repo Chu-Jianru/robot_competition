@@ -19,8 +19,9 @@ from red_blocks import calibrate_red_config, load_red_config, save_red_config
 class LatestFrame:
     """A single decoded frame, replaced rather than queued for processing."""
 
-    def __init__(self):
+    def __init__(self, *, clock=time.monotonic):
         self.lock = threading.Lock()
+        self.clock = clock
         self.frame = None
         self.received_at = 0.0
         self.sequence = 0
@@ -28,12 +29,16 @@ class LatestFrame:
     def put(self, frame):
         with self.lock:
             self.frame = frame
-            self.received_at = time.monotonic()
+            self.received_at = self.clock()
             self.sequence += 1
 
     def get(self):
         with self.lock:
             return self.frame, self.received_at, self.sequence
+
+    def clear(self):
+        with self.lock:
+            self.frame = None
 
 
 class H264Decoder:
@@ -50,7 +55,7 @@ class H264Decoder:
 
 
 class UsbCamera:
-    def __init__(self, folder, serial=None, max_size=1280, camera_fps=30):
+    def __init__(self, folder, serial=None, max_size=1280, camera_fps=30, *, frame_clock=time.monotonic):
         self.folder = Path(folder).resolve()
         self.adb = self.folder / ("adb.exe" if sys.platform == "win32" else "adb")
         self.scrcpy = self.folder / ("scrcpy.exe" if sys.platform == "win32" else "scrcpy")
@@ -64,9 +69,11 @@ class UsbCamera:
         self.log_reader = None
         self.remote_file = None
         self.stop = threading.Event()
-        self.latest = LatestFrame()
+        self.latest = LatestFrame(clock=frame_clock)
         self.error = None
         self.logs = deque(maxlen=80)
+        self._lease = None
+        self._closed = False
 
     def run_adb(self, *args, device=True, check=True):
         prefix = [str(self.adb)]
@@ -79,21 +86,44 @@ class UsbCamera:
         return result.stdout.strip()
 
     def start(self):
+        # Hold the lock through startup and shutdown so two project windows cannot race ADB.
+        lock_path = Path(__file__).resolve().parents[1] / "log" / ".usb_camera.lock"
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        lease = lock_path.open("a+b")
+        try:
+            if sys.platform == "win32":
+                import msvcrt
+                msvcrt.locking(lease.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as error:
+            lease.close()
+            raise RuntimeError("手机相机已由另一个项目窗口使用，请关闭在用的取图窗口") from error
+        self._lease = lease
+        try:
+            self._start()
+        except BaseException:
+            self.close()
+            raise
+
+    def _start(self):
         for file in (self.adb, self.scrcpy, self.server_file):
             if not file.is_file():
-                raise RuntimeError(f"Missing {file.name}; --scrcpy-dir must point to the extracted scrcpy folder.")
+                raise RuntimeError(f"缺少 {file.name}。请检查 scrcpy 目录 {self.folder}")
         result = subprocess.run([str(self.scrcpy), "--version"], capture_output=True,
                                 text=True, encoding="utf-8", errors="replace", timeout=15)
         match = re.search(r"scrcpy\s+(\d+\.\d+(?:\.\d+)?)", result.stdout + result.stderr)
         if not match or match.group(1) != "5.0.1":
-            raise RuntimeError("This client was checked against scrcpy 5.0.1. Keep its matching scrcpy-server file.")
+            actual = match.group(1) if match else "无法读取"
+            raise RuntimeError(f"scrcpy 版本为 {actual}，此取流入口需要 5.0.1 及配套 scrcpy-server")
         # 新起的 adb server 要过一会儿才枚举完 USB；立刻查会返回空表，
         # 不能据此判成“没插手机”。给 10 s 轮询，命中目标就继续。
         devices = []
         usb_devices = []
         states = {}
         deadline = time.monotonic() + 10
-        while time.monotonic() < deadline:
+        while not self.stop.is_set() and time.monotonic() < deadline:
             states = {}
             for line in self.run_adb("devices", device=False).splitlines():
                 parts = line.split()
@@ -106,7 +136,9 @@ class UsbCamera:
                 break
             if not self.serial and len(usb_devices) == 1:
                 break
-            time.sleep(0.25)
+            self.stop.wait(.25)
+        if self.stop.is_set():
+            return
         if self.serial:
             if self.serial not in devices:
                 state = states.get(self.serial)
@@ -116,13 +148,28 @@ class UsbCamera:
                 if state == "offline":
                     raise RuntimeError(
                         "手机处于 offline：先 adb kill-server，再拔插；仍不行就重启手机。")
-                raise RuntimeError("没有找到指定设备；先运行 adb devices 看是否为空。")
+                raise RuntimeError(f"未找到指定手机 {self.serial}。检查数据线，或用菜单 8 检查 USB")
         else:
-            if len(usb_devices) != 1:
-                raise RuntimeError("Connect one authorized USB phone, or specify --serial.")
+            if len(usb_devices) > 1:
+                raise RuntimeError(f"检测到 {len(usb_devices)} 台已授权 USB 手机。只保留俯视手机或用 --serial 指定")
+            if not usb_devices:
+                usb_states = [state for serial, state in states.items()
+                              if ":" not in serial and not serial.startswith("emulator-")]
+                if "unauthorized" in usb_states:
+                    raise RuntimeError("手机未授权，请解锁并允许 USB 调试")
+                if "offline" in usb_states:
+                    raise RuntimeError("手机离线，请检查 USB 数据线")
+                raise RuntimeError("未发现 USB 手机。检查数据线和 USB 调试，或用菜单 8 检查 USB")
             self.serial = usb_devices[0]
-        if int(self.run_adb("shell", "getprop", "ro.build.version.sdk")) < 31:
-            raise RuntimeError("Camera capture needs Android API 31 or newer.")
+        api = int(self.run_adb("shell", "getprop", "ro.build.version.sdk"))
+        if api < 31:
+            raise RuntimeError(f"手机 Android API 为 {api}，相机取流需要 API 31 或更新版本")
+        from daily_tools import camera_available
+        if not camera_available(self.serial, output=lambda *args: self.run_adb(*args, device=False),
+                                report_busy=False):
+            raise RuntimeError("手机已有 scrcpy 通道，请退出其他取图窗口")
+        if self.stop.is_set():
+            return
 
         scid = f"{secrets.randbelow(0x7fffffff):08x}"
         self.remote_file = f"/data/local/tmp/scrcpy-vision-{scid}.jar"
@@ -160,14 +207,15 @@ class UsbCamera:
         # ADB may accept TCP before the Android socket exists. The dummy byte
         # confirms the device-side server, not merely the ADB forward, is ready.
         deadline = time.monotonic() + 20
-        while time.monotonic() < deadline:
+        while not self.stop.is_set() and time.monotonic() < deadline:
             if self.process.poll() is not None:
-                raise RuntimeError("scrcpy server exited; see server messages above.")
+                detail = f" · {self.logs[-1]}" if self.logs else ""
+                raise RuntimeError(f"手机取流服务已退出，退出码 {self.process.returncode}{detail}")
             candidate = socket.socket()
             try:
                 candidate.settimeout(1)
                 candidate.connect(("127.0.0.1", self.port))
-                while time.monotonic() < deadline:
+                while not self.stop.is_set() and time.monotonic() < deadline:
                     try:
                         dummy = candidate.recv(1)
                     except socket.timeout:
@@ -180,8 +228,8 @@ class UsbCamera:
             except OSError:
                 pass
             candidate.close()
-            time.sleep(0.1)
-        raise RuntimeError("USB video socket did not start within 20 seconds.")
+            self.stop.wait(.1)
+        raise RuntimeError("20 秒内未建立手机视频通道。检查手机相机占用和 USB 线")
 
     def _receive(self):
         try:
@@ -198,6 +246,17 @@ class UsbCamera:
             self.stop.set()
 
     def close(self):
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            self._close()
+        finally:
+            if self._lease is not None:
+                self._lease.close()
+                self._lease = None
+
+    def _close(self):
         self.stop.set()
         if self.sock:
             try:
@@ -230,6 +289,70 @@ class UsbCamera:
                 self.run_adb("shell", "rm", "-f", self.remote_file, check=False)
             except (OSError, subprocess.SubprocessError):
                 pass
+
+
+class RetryingCamera:
+    """Keep the viewer alive while a single USB stream is lost or comes back."""
+
+    def __init__(self, factory, *, clock=time.monotonic, first_frame_s=10., stall_s=3., retry_s=2.):
+        self._factory = factory
+        self._clock = clock
+        self._first_frame_s, self._stall_s, self._retry_s = first_frame_s, stall_s, retry_s
+        self._camera = None
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, name="camera-session")
+        self.latest = LatestFrame(clock=clock)
+        self.error = None
+
+    def start(self):
+        self._thread.start()
+
+    def close(self):
+        self._stop.set()
+        camera = self._camera
+        if camera is not None:
+            camera.stop.set()
+        if self._thread.is_alive():
+            self._thread.join(timeout=1.)
+
+    def _run(self):
+        attempt = 0
+        received_frames = False
+        while not self._stop.is_set():
+            camera = self._camera = self._factory(attempt)
+            camera.latest = self.latest
+            try:
+                if self._stop.is_set():
+                    break
+                camera.start()
+                began = self._clock()
+                while not self._stop.wait(.05):
+                    frame, stamp, _ = self.latest.get()
+                    if camera.error:
+                        raise RuntimeError(camera.error)
+                    now = self._clock()
+                    if frame is None and now - began >= self._first_frame_s:
+                        raise RuntimeError(f"手机取流服务已启动，{self._first_frame_s:g} 秒内未收到首帧")
+                    if frame is not None:
+                        if now - stamp >= self._stall_s:
+                            raise RuntimeError(f"手机画面连续 {self._stall_s:g} 秒未更新")
+                        if not received_frames or self.error is not None:
+                            label = "手机画面已恢复，自动重连成功。" if self.error else "已收到手机首帧。"
+                            print(label, flush=True)
+                            received_frames = True
+                            self.error = None
+            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+                if not self._stop.is_set() and str(error) != self.error:
+                    self.error = str(error)
+                    print(f"手机取流异常 · {error}。正在自动重连。", flush=True)
+            finally:
+                try:
+                    camera.close()
+                finally:
+                    self.latest.clear()
+                    self._camera = None
+            attempt += 1
+            self._stop.wait(self._retry_s)
 
 
 def prepare_image(image, rotation):

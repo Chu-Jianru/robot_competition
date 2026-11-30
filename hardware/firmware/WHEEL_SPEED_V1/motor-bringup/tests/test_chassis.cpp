@@ -168,36 +168,43 @@ int main() {
   command("MECANUM 50 0 0 100", 36760); expectWheels(currentLayout[0].wheel);
   command("STOP HOLD", 36761); expectWheels(currentLayout[0].wheel);
   serviceDeadline(36860); stopped();
-  command("MECANUM_MANUAL 50 0 0", 36861); expectWheels(currentLayout[0].wheel);
-  command("MECANUM_MANUAL -50 0 0", 36862); expectWheels(currentLayout[1].wheel);
+  command("MECANUM_MANUAL 59 0 0", 36861); stopped();
+  const int manualForward[4] = {60,60,60,60}, manualReverse[4] = {-60,-60,-60,-60};
+  const int manualLeft[4] = {60,60,-60,-60};
+  command("MECANUM_MANUAL 60 0 0", 36861); expectWheels(manualForward);
+  command("MECANUM_MANUAL -60 0 0", 36862); expectWheels(manualReverse);
   command("MECANUM_MANUAL 0 0 0", 36863); stopped();
-  command("MECANUM_MANUAL 0 50 0", 36863); expectWheels(currentLayout[2].wheel);
-  command("MECANUM 50 0 0 100", 36864); expectWheels(currentLayout[2].wheel);
-  command("MECANUM_KEEP", 37000); expectWheels(currentLayout[2].wheel);
+  command("MECANUM_MANUAL 0 60 0", 36863); expectWheels(manualLeft);
+  command("MECANUM 50 0 0 100", 36864); expectWheels(manualLeft);
+  command("MECANUM_KEEP", 37000); expectWheels(manualLeft);
   command("MECANUM_KEEP", 37250); stopped();  // 达到续期时限后，迟到续期不能重新启动。
   assert(Serial.output.find("STOPPED manual_timeout") != std::string::npos);
-  command("MECANUM_MANUAL 50 0 0", 37251); expectWheels(currentLayout[0].wheel);
-  command("MECANUM_MANUAL 50 50 0", 37252); expectWheels(currentLayout[0].wheel);
+  command("MECANUM_MANUAL 60 0 0", 37251); expectWheels(manualForward);
+  command("MECANUM_MANUAL 60 60 0", 37252); expectWheels(manualForward);
   command("MECANUM_MANUAL 0 0 0", 37253); stopped();
   command("MECANUM 50 0 0 100", 37254); stopped();
-  command("MECANUM_STREAM 20 0 0 151", 37255); stopped();
-  command("MECANUM_STREAM 20 20 1 150", 37256); stopped();
-  command("MECANUM_STREAM 20 5 3 150", 37257);
-  const int streamMixed[4] = {22,28,12,18}; expectWheels(streamMixed);
+  command("MECANUM_STREAM 60 0 0 151", 37255); stopped();
+  command("MECANUM_STREAM 50 50 1 150", 37256); stopped();
+  command("MECANUM_STREAM 67 4 4 150", 37256); stopped();  // One wheel would be at 59%.
+  command("MECANUM_STREAM 50 50 0 150", 37256); stopped();  // Two wheels would be at zero.
+  command("MECANUM_STREAM 68 4 4 150", 37257);
+  const int streamMixed[4] = {68,76,60,68}; expectWheels(streamMixed);
   assert(streamMotion && Serial.output.find("CHASSIS_STREAM LEASE_MS=150") != std::string::npos);
-  command("MECANUM_STREAM -20 -5 -3 75", 37357);
-  const int streamReverse[4] = {-22,-28,-12,-18}; expectWheels(streamReverse);
+  assert(Serial.output.find("CHASSIS_PWM_STREAM MAX_DUTY=100") != std::string::npos);
+  command("MECANUM_STREAM -68 -4 -4 75", 37357);
+  const int streamReverse[4] = {-68,-76,-60,-68}; expectWheels(streamReverse);
   command("PING", 37431); expectWheels(streamReverse);
   // A target arriving at the lease deadline must not re-energize the driver.
-  command("MECANUM_STREAM 20 5 3 150", 37432); stopped();
+  command("MECANUM_STREAM 68 4 4 150", 37432); stopped();
   assert(streamLocked && Serial.output.find("STOPPED stream_timeout") != std::string::npos);
   command("STOP", 37433); stopped();
-  command("MECANUM_STREAM 20 5 3 150", 37434); stopped();
+  command("MECANUM_STREAM 68 4 4 150", 37434); stopped();
   command("MODE CHASSIS", 37435);
   command("LAYOUT CBAD 1 1 1 1", 37436);
-  command("MECANUM_STREAM 20 5 3 150", 37437); expectWheels(streamMixed);
+  command("MECANUM_STREAM 68 4 4 150", 37437); expectWheels(streamMixed);
   command("STOP", 37438); stopped();
-  command("MECANUM_STREAM 20 5 3 150", 37439); expectWheels(streamMixed);
+  command("MECANUM_STREAM 80 15 -5 150", 37439);
+  const int streamFullDuty[4] = {100,90,70,60}; expectWheels(streamFullDuty);
   command("STOP", 37440); stopped();
   command("SPEED_STREAM 600 200 50 150", 37441); stopped();  // No encoder calibration.
   calibrationData.valid = true;
@@ -216,7 +223,7 @@ int main() {
   assert(previousTarget > 0 && previousDuty > 0 && previousDuty <= 40);
   command("SPEED_STREAM 650 200 50 80", 37460);
   assert(goalTarget[0] == 800 && rampedTarget[0] == previousTarget && appliedDuty[0] == previousDuty);
-  command("MECANUM_STREAM 20 0 0 150", 37461);
+  command("MECANUM_STREAM 60 0 0 150", 37461);
   assert(closedLoopActive && goalTarget[0] == 800);  // No mode swap while driving.
   command("SPEED_STREAM 650 200 50 80", 37540); stopped();
   assert(streamLocked && !closedLoopActive);

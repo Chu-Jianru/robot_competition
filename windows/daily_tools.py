@@ -125,16 +125,6 @@ def launch(action, *, batch=None, dry_run=False):
         return 0
     if action == 'usb':
         return 0 if check_phone(report_success=True) else 1
-    if action in ('pose', 'task-preview', 'task', 'task-config') and not CALIB.is_file():
-        print(menu_text('缺少场地标定。选 1 按 S 拍全场，点四角后按回车保存。', 31))
-        return 1
-    if action == 'task' and not has_encoder_calibration():
-        print(menu_text('需要本车编码器参数。先选 11 自动标定。', 31))
-        return 1
-    if action in ('capture', 'tag', 'pose', 'task-preview', 'task', 'task-config'):
-        serial = check_phone()
-        if serial is None or not camera_available(serial):
-            return 1
     if action == 'task':
         print('给底盘上电并关闭调试面板。车可以从场内任意位置、任意朝向起步。')
         print('任务窗口按 B 选蓝方、Y 选黄方，显示 SPACE start 时按空格。Q 或 Esc 停车退出。')
@@ -161,15 +151,7 @@ def launch(action, *, batch=None, dry_run=False):
     if action == 'panel':
         print('将打开轮速标定窗口。选择连接后，确认四轮架空才可开始标定。')
     if action == 'keyboard':
-        print('\n1  轮速闭环（默认）\n2  直接 PWM（最高 100% 占空比）\n0  返回')
-        mode = input('选择遥控模式：').strip()
-        if mode not in ('', '1', '2'):
-            return 130
-        if mode == '2':
-            args.append('--pwm')
-        print('遥控窗口接受按键；旁边会另开检测窗口，显示场地分界、tag 和红块（障碍按菜单 14 的开关）。')
-        print('检测需要手机 USB 和场地标定，不可用时窗口不出现，遥控仍可单独使用。')
-        print('在检测窗口上点一下会把键盘焦点还给遥控窗口；关闭它只停检测。')
+        print('正在打开直接 PWM 遥控。蓝牙和手机检测分别连接，蓝牙就绪后可操作。')
     sys.stdout.flush()
     status = subprocess.run(args, cwd=ROOT).returncode
     if status not in (0, 130):
@@ -242,25 +224,27 @@ def check_phone(*, report_success=False):
     return None
 
 
-def scrcpy_channels(serial):
+def scrcpy_channels(serial, *, output=None):
     """Return (forward lines, reverse lines) that name a scrcpy socket."""
-    forwards = [line for line in adb_output('forward', '--list').splitlines()
+    output = output or adb_output
+    forwards = [line for line in output('forward', '--list').splitlines()
                 if line.split()[:1] == [serial] and 'localabstract:scrcpy' in line]
-    reverses = [line for line in adb_output('-s', serial, 'reverse', '--list').splitlines()
+    reverses = [line for line in output('-s', serial, 'reverse', '--list').splitlines()
                 if 'localabstract:scrcpy' in line]
     return forwards, reverses
 
 
-def scrcpy_server_running(serial):
+def scrcpy_server_running(serial, *, output=None):
     """True/False from the device process list; None when ps cannot answer."""
+    output = output or adb_output
     for args in (('ps', '-A'), ('ps',)):
         try:
-            output = adb_output('-s', serial, 'shell', *args)
+            listing = output('-s', serial, 'shell', *args)
         except RuntimeError:
             continue
-        if len(output.splitlines()) < 2:
+        if len(listing.splitlines()) < 2:
             continue
-        return 'com.genymobile.scrcpy.Server' in output
+        return 'com.genymobile.scrcpy.Server' in listing
     return None
 
 
@@ -280,7 +264,7 @@ def port_in_use(port):
     return False
 
 
-def channel_is_stale(serial, line):
+def channel_is_stale(serial, line, *, output=None):
     """A forward with no device-side server and no connected client is a leftover.
 
     Both answers must be positive facts; an unreadable process list or netstat
@@ -289,28 +273,30 @@ def channel_is_stale(serial, line):
     parts = line.split()
     if len(parts) < 3 or not parts[1].startswith('tcp:'):
         return False
-    if scrcpy_server_running(serial) is not False:
+    if scrcpy_server_running(serial, output=output) is not False:
         return False
     return port_in_use(int(parts[1][4:])) is False
 
 
-def clear_stale_channels(serial, forwards):
+def clear_stale_channels(serial, forwards, *, output=None):
+    output = output or adb_output
     for line in forwards:
         try:
-            adb_output('-s', serial, 'forward', '--remove', line.split()[1])
+            output('-s', serial, 'forward', '--remove', line.split()[1])
         except RuntimeError:
             return False
     return True
 
 
-def camera_available(serial):
-    forwards, reverses = scrcpy_channels(serial)
-    stale = [line for line in forwards if channel_is_stale(serial, line)]
-    if stale and clear_stale_channels(serial, stale):
+def camera_available(serial, *, output=None, report_busy=True):
+    forwards, reverses = scrcpy_channels(serial, output=output)
+    stale = [line for line in forwards if channel_is_stale(serial, line, output=output)]
+    if stale and clear_stale_channels(serial, stale, output=output):
         print(menu_text('已清理上次取图留下的 scrcpy 通道。', 33))
         forwards = [line for line in forwards if line not in stale]
     if forwards or reverses:
-        print(menu_text('手机已有 scrcpy 通道。请退出正在取图的窗口，再重试。', 31))
+        if report_busy:
+            print(menu_text('手机已有 scrcpy 通道。请退出正在取图的窗口，再重试。', 31))
         return False
     return True
 

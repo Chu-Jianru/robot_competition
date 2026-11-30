@@ -10,15 +10,17 @@ from unittest.mock import Mock, patch
 import cv2
 import numpy as np
 
-from chassis_link import ChassisLink
+from chassis_link import STREAM_SEND_MARGIN_S, ChassisLink
 from calibrate_drive import (ObstacleGate, Pose, fit_gains, measure_drive, motion_fits, obstacles_near_car,
                              save_obstacle_images, stable_pose, trial_gain)
 from field_view import FieldCalibration
 from pose_tag import detect
-from run_task import (DriveConfig, MAX_AGE, SweepPolicy, VisionWorker,
-                      build_parser, can_start, fresh, latest_scene, observe, overlapping_boxes)
+from run_task import (AUTO_RETRIES, DriveConfig, MAX_AGE, SweepPolicy, VisionWorker,
+                      build_parser, can_start, fresh, latest_scene, observe, overlapping_boxes, run)
+from sweep_policy import SHORT_LEASE_S
 from tag_detector import TAG_ID, TAG_OVERLAY_COLOR
 from test_chassis_link import FakeFirmware
+from vision_status import vision_wait_reason
 
 
 class HoldVisionTest(unittest.TestCase):
@@ -117,6 +119,20 @@ class TaskSceneTest(unittest.TestCase):
         self.assertTrue(fresh(scene, 4.34))
         self.assertFalse(fresh(scene, 4.36))
 
+    def test_a_frame_published_after_the_loop_read_the_clock_is_still_fresh(self):
+        """主循环先取 now、后读 vision.latest 的竞态不能判成视觉失效。
+
+        现场故障：日志出现 frame_age_ms=-203，随后以「任务终止，视觉失效：
+        vision stale」退出。原因是视觉线程在主循环两次读取之间发布了新帧，
+        旧代码要求 now - stamp >= 0，把这个刚生成的帧判成无效。
+        """
+        scene = dict(valid=True, robot=(0., 0., 0.), stamp=5.0, seam_bias=0.,
+                     blocks=[], obstacles=[])
+        # 新帧比本轮取到的 now 还晚 0.203 s，属于正常竞态。
+        self.assertTrue(fresh(scene, 4.797))
+        # 上限仍然生效：超过 MAX_AGE 就失效。
+        self.assertFalse(fresh(scene, 5.0 + MAX_AGE + .01))
+
     def test_missing_colour_boundary_blocks_policy(self):
         self.image[512:980, 20:980] = (10, 230, 240)
         scene, _, _ = observe(self.image, self.calib, 4.)
@@ -135,9 +151,11 @@ class TaskSceneTest(unittest.TestCase):
                 scene, marked, reason = observe(image, self.calib, 4., home_side=side,
                                                 detect_obstacles=False)
                 self.assertTrue(scene["valid"], reason)
-                self.assertEqual(tuple(marked[corner_y, corner_x]), TAG_OVERLAY_COLOR)
-                self.assertEqual(tuple(marked[cy + sign * 45, cx]), TAG_OVERLAY_COLOR)
-                self.assertNotEqual(tuple(marked[cy - sign * 45, cx]), TAG_OVERLAY_COLOR)
+                # `marked` 是带边距画布，tag 覆盖层也画在画布坐标上。
+                off = round(self.calib.offset)
+                self.assertEqual(tuple(marked[corner_y + off, corner_x + off]), TAG_OVERLAY_COLOR)
+                self.assertEqual(tuple(marked[cy + sign * 45 + off, cx + off]), TAG_OVERLAY_COLOR)
+                self.assertNotEqual(tuple(marked[cy - sign * 45 + off, cx + off]), TAG_OVERLAY_COLOR)
 
     def test_tag_overlay_is_still_visible_when_seam_is_missing(self):
         self.image[512:740, 20:980] = (10, 230, 240)
@@ -148,6 +166,57 @@ class TaskSceneTest(unittest.TestCase):
         self.assertFalse(scene["valid"])
         self.assertTrue(stats["tag_ok"])
         self.assertTrue(np.any(np.all(marked == TAG_OVERLAY_COLOR, axis=2)))
+
+    def test_missing_tag_keeps_the_field_seam_and_red_blocks_visible(self):
+        self.image[735:805, 455:525] = (230, 50, 30)
+        scene, marked, label = observe(self.image, self.calib, 4., home_side=None)
+        self.assertFalse(scene["valid"])
+        self.assertIn("no_marker", label)
+        self.assertTrue(scene["field_visible"])
+        self.assertEqual(scene["red_count"], 2)
+        self.assertEqual(scene["tag_ids"], [])
+        self.assertTrue(np.any(np.all(marked == (255, 255, 0), axis=2)))
+
+    def test_uncalibrated_inputs_show_only_the_observations_present(self):
+        blank = np.zeros_like(self.image)
+        cases = {
+            "field": (self.image.copy(), True, 0, []),
+            "red": (blank.copy(), False, 1, []),
+            "tag": (blank.copy(), False, 0, [TAG_ID]),
+        }
+        floor = cases["field"][0]
+        floor[350:410, 480:530] = (10, 230, 240)
+        floor[600:655, 480:530] = (230, 50, 30)
+        floor[735:805, 455:525] = (230, 50, 30)
+        cases["red"][0][120:146, 130:156] = (0, 0, 220)
+        cases["tag"][0][730:810, 450:530] = self.image[730:810, 450:530]
+        for name, (image, field, red, tags) in cases.items():
+            with self.subTest(name=name):
+                scene, _, _ = observe(image, None, 4.)
+                self.assertFalse(scene["valid"])
+                self.assertIsNone(scene["robot"])
+                self.assertEqual((scene["field_visible"], scene["red_count"], scene["tag_ids"]),
+                                 (field, red, tags))
+
+    def test_size_mismatch_still_detects_red_in_original_pixels(self):
+        image = np.zeros((300, 400, 3), np.uint8)
+        image[120:146, 130:156] = (0, 0, 220)
+        scene, _, label = observe(image, self.calib, 4.)
+        self.assertEqual(label, "frame size differs from calibration")
+        self.assertFalse(scene["valid"])
+        self.assertEqual(scene["red_count"], 1)
+        message = vision_wait_reason(label, scene)
+        self.assertIn("当前 400×300", message)
+        self.assertIn("标定 1000×1000", message)
+
+    def test_tag_detector_error_is_reported_without_losing_field_or_red_blocks(self):
+        with patch("run_task.detect_markers", side_effect=AttributeError("ArUco unavailable")):
+            scene, _, label = observe(self.image, self.calib, 4.)
+        self.assertFalse(scene["valid"])
+        self.assertTrue(scene["field_visible"])
+        self.assertGreaterEqual(scene["red_count"], 2)
+        self.assertIn("Tag 检测器出错", vision_wait_reason(label, scene))
+        self.assertIn("ArUco unavailable", vision_wait_reason(label, scene))
 
     def test_overlap_of_exactly_seventy_percent_keeps_both_boxes(self):
         a = (0, 0, 20, 20)
@@ -169,9 +238,11 @@ class TaskSceneTest(unittest.TestCase):
         self.assertEqual(stats["overlap_dropped"], 2)
         self.assertEqual(len(scene["blocks"]), 2)
         self.assertTrue(all(abs(block[0]) < .001 for block in scene["blocks"]))
+        # `marked` 是带边距画布，比场地视图多出一圈 offset。
+        off = round(self.calib.offset)
         for y in (610, 630):
-            self.assertEqual(tuple(marked[y, 490]), (0, 235, 0))
-            self.assertNotEqual(tuple(marked[y, 493]), (0, 235, 0))
+            self.assertEqual(tuple(marked[y + off, 490 + off]), (0, 235, 0))
+            self.assertNotEqual(tuple(marked[y + off, 493 + off]), (0, 235, 0))
 
     def test_empty_field_mode_skips_obstacle_vision_but_keeps_pose_and_blocks(self):
         with patch("run_task._obstacles") as obstacle_detector:
@@ -181,6 +252,87 @@ class TaskSceneTest(unittest.TestCase):
         self.assertIsNotNone(scene["robot"])
         self.assertEqual(len(scene["blocks"]), 2)
         self.assertEqual(scene["obstacles"], [])
+
+    def test_oriented_box_keeps_long_side_along_the_detected_angle(self):
+        """`cv2.boxPoints` 的尺寸参数是 (沿 angle+90° 的边长, 沿 angle 的边长)。
+
+        `angle` 是长边方向，所以长边必须放在第二个分量。放反会让宽高互换，
+        画出来的框缩成一半并朝错方向——现场表现为「框比车小一圈」。
+        这里直接按绘制端的公式重建四角，断言长边确实落在 angle 方向。
+        """
+        # 斜放 30°、长边 200、短边 100 的矩形。
+        cv2.fillPoly(self.image, [np.int32(cv2.boxPoints(((620, 400), (200, 100), -30)))],
+                     (35, 40, 45))
+        scene, _, reason = observe(self.image, self.calib, 4.)
+        self.assertTrue(scene["valid"], reason)
+        (_, _, long_half, short_half, angle), = scene["obstacle_shapes"]
+        self.assertGreater(long_half, short_half)
+        # 复刻绘制端：长边放第一分量，角度取 -angle（画布 y 轴朝下）。
+        deg = -math.degrees(angle)
+        corners = cv2.boxPoints(((0, 0), (2 * long_half, 2 * short_half), deg))
+        edges = [np.linalg.norm(corners[(i + 1) % 4] - corners[i]) for i in range(4)]
+        # 长边必须真是一条边，长度等于 2*long_half。
+        self.assertAlmostEqual(max(edges), 2 * long_half, delta=.002)
+        self.assertAlmostEqual(min(edges), 2 * short_half, delta=.002)
+        # 长边方向应与 -angle 一致（画布 y 轴朝下，角度取镜像）。
+        long_edge = max(range(4), key=lambda i: edges[i])
+        direction = math.degrees(math.atan2(
+            (corners[(long_edge + 1) % 4] - corners[long_edge])[1],
+            (corners[(long_edge + 1) % 4] - corners[long_edge])[0]))
+        diff = abs((direction + math.degrees(angle) + 90) % 180 - 90)
+        self.assertLess(diff, 1.5)
+
+    def test_obstacle_shape_follows_the_rotated_contour_not_the_axis_aligned_box(self):
+        """车体斜停时，可视化要用贴合轮廓的旋转矩形。
+
+        轴对齐包围盒（hx/hy）会把斜放的矩形放大，画出来明显背离轮廓。
+        `obstacle_shapes` 保存轮廓自身朝向与沿该朝向的半宽高。
+        """
+        # 一个斜放 30° 的深色矩形，模拟斜停的车体。
+        box = ((620, 400), (180, 90), -30)
+        cv2.fillPoly(self.image, [np.int32(cv2.boxPoints(box))], (35, 40, 45))
+        scene, _, reason = observe(self.image, self.calib, 4.)
+        self.assertTrue(scene["valid"], reason)
+        self.assertEqual(len(scene["obstacles"]), 1)
+        (ax, ay, ahx, ahy), = scene["obstacles"]
+        (ox, oy, long_half, short_half, angle), = scene["obstacle_shapes"]
+        # 旋转框与轴对齐框描述同一个物体，中心一致。
+        self.assertAlmostEqual(ox, ax, delta=.005)
+        self.assertAlmostEqual(oy, ay, delta=.005)
+        # 源图绕着 -30°，世界坐标 y 轴朝上，角度应镜像为 +30° 左右。
+        self.assertAlmostEqual(math.degrees(angle), 30., delta=8.)
+        # 旋转框更贴合：长边明显长于短边，且短边小于轴对齐框的较大半宽。
+        self.assertGreater(long_half, short_half)
+        self.assertGreater(long_half / short_half, 1.4)
+        self.assertLess(short_half, max(ahx, ahy))
+
+    def test_obstacle_shape_coordinates_match_obstacles_in_both_home_directions(self):
+        """两种起跑侧下，旋转框与轴对齐框必须落在同一处。
+
+        `obstacle_shapes` 的 x/y 在 observe 里乘过 direction，绘制端必须用与
+        `obstacles` 相同的公式把 direction 乘回去。曾漏乘一次，导致黄区起跑
+        （direction=-1）时旋转框整体镜像到对面半区，看起来像凭空多出障碍。
+        """
+        box = ((620, 400), (180, 90), -30)
+        cv2.fillPoly(self.image, [np.int32(cv2.boxPoints(box))], (35, 40, 45))
+        for side in ("blue", "yellow"):
+            with self.subTest(side=side):
+                image = self.image.copy()
+                if side == "yellow":
+                    # 黄区起跑：把场地上下翻转，使 home_side 变成 yellow。
+                    image = cv2.rotate(image, cv2.ROTATE_180)
+                    blue = np.all(image == (230, 50, 30), axis=2)
+                    yellow = np.all(image == (10, 230, 240), axis=2)
+                    image[blue] = (10, 230, 240)
+                    image[yellow] = (230, 50, 30)
+                scene, _, reason = observe(image, self.calib, 4., home_side=side)
+                self.assertTrue(scene["valid"], reason)
+                self.assertEqual(scene["home_side"], side)
+                self.assertEqual(len(scene["obstacles"]), 1)
+                (ax, ay, _, _), = scene["obstacles"]
+                (ox, oy, _, _, _), = scene["obstacle_shapes"]
+                self.assertAlmostEqual(ox, ax, delta=.005)
+                self.assertAlmostEqual(oy, ay, delta=.005)
 
     def test_wall_outside_visible_field_cannot_merge_with_wall_side_blocks(self):
         # The rectified square includes a tinted strip outside the inner wall.
@@ -357,16 +509,253 @@ class TaskSceneTest(unittest.TestCase):
         self.assertEqual([(y < 0, own) for _, y, _, _, own in sorted(scene["blocks"], key=lambda b: b[1])],
                          [(True, True), (False, False)])
 
-    def test_wheel_mix_is_bounded_before_transmission(self):
-        drive = DriveConfig("COM6", "CBAD", 10., 12., 100., 2500, (1, 1, 1, 1))
-        output, physical = drive.convert((.20, -.10, .5))
-        self.assertLessEqual(sum(map(abs, output)), 2500)
-        self.assertGreater(physical[0], 0)
-        self.assertLess(physical[1], 0)
-        self.assertGreater(physical[2], 0)
-        self.assertEqual(drive.convert((.1, 0., 0.))[0], (1000, 0, 0))
-        with self.assertRaisesRegex(ValueError, "重新运行"):
-            drive.verify_board((3600, (1, -1, 1, 1)))
+    def test_pwm_task_uses_only_port_and_layout_from_saved_calibration(self):
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "task_drive.json"
+            with patch("run_task.DRIVE_CONFIG_PATH", path):
+                self.assertEqual(DriveConfig.load(), DriveConfig("COM6", "CBDA"))
+                path.write_text('{"port":"COM8","layout":"CBAD","max_wheel_counts_per_s":2500}',
+                                encoding="utf-8")
+                self.assertEqual(DriveConfig.load(), DriveConfig("COM8", "CBAD"))
+            path.write_text('{"port":"COM8","layout":"AAAA"}', encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "轮位"):
+                DriveConfig.load(path)
+
+    def test_task_sends_policy_duty_unchanged_with_a_vision_deadline(self):
+        link = self.run_with_pwm_target(short=False)
+        link.stream.assert_called_once()
+        self.assertEqual(link.stream.call_args.args, (67, 3, -4))
+        self.assertAlmostEqual(link.stream.call_args.kwargs["valid_until"], 1.09 + MAX_AGE)
+
+    def test_short_task_command_does_not_renew_from_the_same_frame(self):
+        link = self.run_with_pwm_target(short=True)
+        self.assertEqual(link.stream.call_count, 2)
+        for attempt, now in zip(link.stream.call_args_list, (1.09, 1.15)):
+            self.assertEqual(attempt.args, (67, 3, -4))
+            self.assertAlmostEqual(attempt.kwargs["valid_until"], now + SHORT_LEASE_S + STREAM_SEND_MARGIN_S)
+
+    def test_task_stops_on_a_partial_frame_and_requires_space_to_resume(self):
+        with patch("run_task.print") as report:
+            link = self.run_with_pwm_target(short=False, transient_loss=True)
+        actions = [event for event in link.method_calls if event[0] in ("stop", "stream")]
+        self.assertEqual([event[0] for event in actions], ["stream", "stop", "stream"])
+        self.assertAlmostEqual(actions[-1].kwargs["valid_until"], 1.24 + MAX_AGE)
+        messages = [event.args[0] for event in report.call_args_list]
+        loss = [message for message in messages if "任务已暂停并请求停车" in message]
+        self.assertEqual(len(loss), 1)
+        self.assertIn("未识别到车顶 Tag", loss[0])
+        # 画面恢复后既提示会自动继续，也保留手动按空格立即恢复的入口。
+        self.assertTrue(any("条件恢复后自动继续" in message and "按空格立即恢复" in message
+                            for message in messages))
+
+    def test_paused_task_resumes_by_itself_once_the_frame_returns(self):
+        """断帧暂停后不按空格：条件恢复并沉降后自己继续，且沿用原 90 秒计时。"""
+        policy = Mock(valid=True, phase="wall_push", reason="", route=None, short_motion=False,
+                      stage="clusters")
+        policy.step.return_value = (67, 3, -4)
+        with patch("run_task.print") as report:
+            link = self.run_with_pwm_target(short=False, transient_loss=True, policy=policy,
+                                            auto_resume=True)
+        messages = [event.args[0] for event in report.call_args_list]
+        resumed = [message for message in messages if "自动恢复（第 1/" in message]
+        self.assertEqual(len(resumed), 1)
+        self.assertIn("clusters", resumed[0])
+        self.assertIn("继续原 90 秒计时", resumed[0])
+        # 自动恢复后车必须真的又发出指令，不能只是把状态标成运行。
+        actions = [event for event in link.method_calls if event[0] == "stream"]
+        self.assertGreaterEqual(len(actions), 2)
+
+    def test_auto_resume_stops_retrying_after_its_cap(self):
+        """恢复后立刻又掉帧时不能无限自动恢复。"""
+        policy = Mock(valid=True, phase="wall_push", reason="", route=None, short_motion=False,
+                      stage="wall")
+        policy.step.return_value = (67, 3, -4)
+        with patch("run_task.print") as report:
+            self.run_with_pwm_target(short=False, transient_loss=True, policy=policy,
+                                     flapping=True)
+        messages = [event.args[0] for event in report.call_args_list]
+        resumes = [message for message in messages if "自动恢复（第" in message]
+        self.assertEqual(len(resumes), AUTO_RETRIES)
+        self.assertIn(f"{AUTO_RETRIES}/{AUTO_RETRIES}", resumes[-1])
+        # 用尽后只提示一次，不逐帧刷屏。
+        self.assertEqual(len([m for m in messages if "已用尽（" in m]), 1)
+
+    def test_link_drop_reconnects_by_itself_and_then_resumes(self):
+        """掉线后不等按 R：自动重连，重连成功后自动恢复，原 90 秒计时继续。"""
+        policy = Mock(valid=True, phase="wall_push", reason="", route=None, short_motion=False,
+                      stage="wall")
+        policy.step.return_value = (67, 3, -4)
+        dropped, fresh = (Mock(ready=True, error=None, busy=False, stream_outputs=(),
+                               connect_timeout_s=8.) for _ in range(2))
+        with patch("run_task.print") as report:
+            self.run_with_pwm_target(short=False, policy=policy, links=(dropped, fresh),
+                                     link_drop_at=2.0)
+        messages = [event.args[0] for event in report.call_args_list]
+        self.assertTrue(any("自动重连底盘" in message for message in messages))
+        self.assertTrue(any("自动恢复（第 1/" in message for message in messages))
+        self.assertFalse(any("按 R 继续" in message for message in messages))
+        dropped.close.assert_called_once()   # 重连前先把旧链路关掉
+        fresh.start.assert_called_once()     # 新链路重新握手
+        self.assertTrue(any(event[0] == "stream" for event in fresh.method_calls))
+
+    def test_pause_keeps_the_sweep_stage_instead_of_rebuilding_the_policy(self):
+        """掉帧暂停只丢运动计划：阶段和失败记忆必须留着，不能重建策略。"""
+        policy = Mock(valid=True, phase="wall_push", reason="", route=None, short_motion=False,
+                      stage="wall")
+        policy.step.return_value = (67, 3, -4)
+        with patch("run_task.print"):
+            self.run_with_pwm_target(short=False, transient_loss=True, policy=policy)
+        # 初始一次 + 首次选定己方半区一次 = 2；暂停若重建策略会变成 3。
+        self.assertEqual(self.policy_cls.call_count, 2)
+        self.assertEqual(policy.drop_route.call_count, 1)
+        self.assertIn("wall", policy.drop_route.call_args.args[1])
+
+    def test_state_sequence_is_logged_explicitly(self):
+        """状态转移必须显式落在诊断日志里，而不是只靠布尔量推导。"""
+        diag = Mock(began=1.0)
+        policy = Mock(valid=True, phase="wall_push", reason="", route=None, short_motion=False,
+                      stage="wall")
+        policy.step.return_value = (67, 3, -4)
+        self.run_with_pwm_target(short=False, transient_loss=True, policy=policy, diagnostics=diag)
+        states = [call.args[1] for call in diag.add.call_args_list
+                  if isinstance(call.args[1], str) and call.args[1].startswith("状态 ")]
+        self.assertIn("状态 ready", states)
+        self.assertIn("状态 starting", states)     # 按空格后、递出指令前的中间态
+        self.assertIn("状态 running", states)
+        self.assertIn("状态 paused", states)
+
+    def test_starting_state_does_not_skip_straight_to_running(self):
+        """STARTING 要真的出现一次，否则等于没有这个中间态。"""
+        diag = Mock(began=1.0)
+        policy = Mock(valid=True, phase="wall_push", reason="", route=None, short_motion=False,
+                      stage="wall")
+        policy.step.return_value = (67, 3, -4)
+        self.run_with_pwm_target(short=False, policy=policy, diagnostics=diag)
+        states = [call.args[1] for call in diag.add.call_args_list
+                  if isinstance(call.args[1], str) and call.args[1].startswith("状态 ")]
+        self.assertLess(states.index("状态 starting"), states.index("状态 running"))
+
+    def test_ninety_seconds_ends_in_finished_state_with_an_explicit_stop(self):
+        """90 秒到点：进 FINISHED、主动停车并记录收尾结论，不再裸 return。"""
+        diag = Mock(began=1.0)
+        policy = Mock(valid=True, phase="wall_push", reason="", route=None, short_motion=False,
+                      stage="wall")
+        policy.step.return_value = (67, 3, -4)
+        with patch("run_task.print") as report:
+            link = self.run_with_pwm_target(short=False, policy=policy, diagnostics=diag,
+                                            run_for=200.0)
+        states = [call.args[1] for call in diag.add.call_args_list
+                  if isinstance(call.args[1], str) and call.args[1].startswith("状态 ")]
+        self.assertEqual(states[-1], "状态 finished")
+        link.stop.assert_called()          # 显式停车，而不是只靠 close()
+        messages = [event.args[0] for event in report.call_args_list]
+        self.assertTrue(any("90 秒收尾" in message for message in messages))
+
+    def test_unexpected_exception_stops_the_car_before_exiting(self):
+        """单帧异常不能把车留在运动状态：必须先请求停车并记下结论再抛出。"""
+        policy = Mock(valid=True, phase="wall_push", reason="", route=None, short_motion=False,
+                      stage="wall")
+        policy.step.side_effect = RuntimeError("boom")
+        link = Mock(ready=True, error=None, busy=False, stream_outputs=(), connect_timeout_s=8.)
+        link.start = Mock()
+        with patch("run_task.print") as report, self.assertRaises(RuntimeError):
+            self.run_with_pwm_target(short=False, policy=policy, link_override=link)
+        link.stop.assert_called()
+        messages = [event.args[0] for event in report.call_args_list]
+        self.assertTrue(any("异常退出" in message for message in messages))
+        self.assertTrue(any("异常收尾" in message for message in messages))
+        link.close.assert_called_once()
+
+    def run_with_pwm_target(self, *, short, transient_loss=False, policy=None,
+                            auto_resume=False, flapping=False, links=None, link_drop_at=None,
+                            diagnostics=None, run_for=None, link_override=None):
+        clock = Mock(return_value=1.0)
+        frame = np.zeros((32, 32, 3), np.uint8)
+        scene = dict(valid=True, robot=(0., -.2, 0.), stamp=clock.return_value,
+                     home_side="blue", seam_bias=0., blocks=[], obstacles=[])
+        calib = SimpleNamespace(size=32, canvas_size=32, offset=0, field_mm=1200, margin_mm=0)
+        vision = Mock(camera=Mock(error=None), detector=None, error=None, rejected_label=None,
+                      home_side=None, display_latest=(scene, frame, "valid"))
+        policy = policy or Mock(valid=True, phase="wall_push", reason="", route=None, short_motion=short)
+        if link_override is None:
+            policy.step.return_value = (67, 3, -4)
+        self.policy_cls = Mock(return_value=policy)
+        link = link_override or Mock(ready=True, error=None, busy=False, stream_outputs=(),
+                                     connect_timeout_s=8.)
+        link.start = Mock()
+        if links is not None:
+            dropped, replacement = links
+            dropped.start = Mock()
+            dropped.dropped = False       # 只在第一次越过断线时刻时置位
+            replacement.start = Mock()
+            link = dropped
+            replacement_link = replacement
+            chassis_side_effect = [dropped, replacement]
+        else:
+            replacement_link = None
+            chassis_side_effect = None
+        if auto_resume:
+            # 只按一次空格发车；之后掉帧、恢复都不再按键，全靠自动恢复。
+            keys = iter((-1, -1, ord(" "), -1, -1) + (-1,) * 300 + (27,))
+        elif run_for is not None:
+            # 只按一次空格发车，之后一直不按键，让 90 秒自然到时。
+            # 每次循环 0.03 s，所以按键序列要够长（90 s 约 3000 帧）。
+            keys = iter((-1, -1, ord(" ")) + (-1,) * 8000 + (27,))
+        elif link_drop_at is not None:
+            # 只按一次空格发车；断线后不按 R，仍要自动重连并自动恢复。
+            keys = iter((-1, -1, ord(" ")) + (-1,) * 900 + (27,))
+        elif flapping:
+            # 先按空格发车，之后掉帧 → 恢复 → 再掉帧循环，始终不给再按空格的机会。
+            keys = iter((-1, -1, ord(" ")) + (-1,) * 900 + (27,))
+        elif transient_loss:
+            keys = iter((-1, -1, ord(" "), -1, -1, -1, -1, ord(" "), 27))
+        else:
+            keys = iter((-1, -1, ord(" "), -1, -1, 27) if short else (-1, -1, ord(" "), 27))
+
+        def read_key(_):
+            clock.return_value += .03
+            if run_for is not None and clock.return_value > run_for:
+                return 27
+            if link_drop_at is not None and clock.return_value >= link_drop_at and not dropped.dropped:
+                dropped.dropped = True
+                dropped.error = "设备超过 2.5 s 无应答，已放弃控制"
+                dropped.ready = False
+            # 90 秒场景要求车一直在跑：每帧都给一帧新鲜画面。
+            if run_for is not None:
+                vision.display_latest = ({**scene, "stamp": clock.return_value}, frame, "valid")
+                return next(keys)
+            if transient_loss and 1.11 < clock.return_value < 1.14:
+                vision.display_latest = ({**scene, "stamp": clock.return_value, "valid": False,
+                                          "robot": None, "red_count": 2}, frame, f"ID {TAG_ID}: no_marker")
+            elif flapping:
+                # 1.5 s 前保持有效让车正常发车；之后按「坏 0.4 s / 好 1.0 s」循环：
+                # 好帧够长能触发自动恢复（0.5 s 沉降），但撑不到 3 s 的清零门槛，
+                # 于是自动恢复次数会一路累加到上限后停止。
+                bad = clock.return_value > 1.5 and (clock.return_value - 1.5) % 1.4 < .4
+                vision.display_latest = (
+                    {**scene, "stamp": clock.return_value, "valid": not bad,
+                     "robot": None if bad else (0., -.2, 0.), "red_count": 2},
+                    frame, f"ID {TAG_ID}: no_marker" if bad else "valid")
+            elif not short or clock.return_value < 1.11 or clock.return_value > 1.14:
+                vision.display_latest = ({**scene, "stamp": clock.return_value}, frame, "valid")
+            return next(keys)
+
+        diag = diagnostics or Mock(began=1.0)
+        with (patch("run_task.task_vision", return_value=vision),
+              patch("run_task.SweepPolicy", self.policy_cls),
+              patch("run_task.ChassisLink", side_effect=chassis_side_effect, return_value=link) as chassis,
+              patch("run_task.time.perf_counter", clock), patch("run_task.time.sleep"),
+              patch("run_task.TaskDiagnostics", return_value=diag),
+              patch("run_task.show_status_title"),
+              patch.multiple(cv2, namedWindow=Mock(), resizeWindow=Mock(), imshow=Mock(),
+                             getWindowProperty=Mock(return_value=1), waitKey=Mock(side_effect=read_key),
+                             destroyAllWindows=Mock())):
+            self.assertEqual(run(SimpleNamespace(obstacles=True), calib, DriveConfig()), 0)
+        self.assertTrue(chassis.call_args.kwargs["require_full_pwm"])
+        self.last_diagnostics = diag
+        self.last_link = replacement_link or link
+        self.last_link.close.assert_called_once()
+        return self.last_link
 
     def test_encoder_calibration_corrects_roof_scale_and_layout(self):
         start = Pose(0., 0., math.pi / 2, 55.)
@@ -406,6 +795,66 @@ class TaskSceneTest(unittest.TestCase):
                 self.assertIn(f"tag 投影边长 50.0 → {end.side_mm:.1f} mm", message)
                 self.assertIn(f"编码器原始增量 A={after[0] - before[0]:+d}", message)
                 self.assertIn("轮位 CBDA（FL/FR/RL/RR）", message)
+
+
+    def test_block_against_the_wall_is_not_cropped_by_the_surveyed_square(self):
+        """贴墙红块的中心会因车高视差越出地面四边形，不能因此丢掉。"""
+        # 场地视图 x≈6px、y≈600px 处的 20 mm 块，中心贴近左边界。
+        self.image[608:624, 24:40] = (0, 0, 220)
+        scene, _, reason = observe(self.image, self.calib, 4., detect_obstacles=False)
+        self.assertTrue(scene["valid"], reason)
+        # 场地内两块 + 贴左墙一块。
+        self.assertEqual(len(scene["blocks"]), 3)
+        wall = min(scene["blocks"], key=lambda block: block[0])
+        self.assertGreater(wall[0], -.6)
+        self.assertLess(wall[0], -.55)
+
+    def test_canvas_keeps_the_bleed_margin_around_the_field(self):
+        self.assertEqual(self.calib.canvas_size,
+                         round(self.calib.size + 2 * self.calib.margin_px))
+        self.assertGreater(self.calib.offset, 0.)
+        view = self.calib.warp_bleed(self.image)
+        self.assertEqual(view.shape[0], self.calib.canvas_size)
+        scene, marked, reason = observe(self.image, self.calib, 4., detect_obstacles=False)
+        self.assertTrue(scene["valid"], reason)
+        # 场地左上角落在画布 (offset, offset)，覆盖层也画在画布坐标上。
+        self.assertEqual(marked.shape[0], self.calib.canvas_size)
+        self.assertAlmostEqual(scene["robot"][0], 0., delta=.02)
+
+
+class TaskTagToleranceTest(unittest.TestCase):
+    """车顶 tag 的投影边长比标称值偏大；门限过紧会让贴墙的车丢失定位。"""
+
+    def test_side_tolerance_admits_the_observed_wall_side_scale(self):
+        calib = FieldCalibration(np.float32([[0, 0], [480, 0], [480, 360], [0, 360]]),
+                                 size=360, source_size=(480, 360))
+        # 实测贴墙时 tag 投影边长约 +18%：58 mm 对应 50 mm 标称。
+        for side_mm, expected in ((50., "ok"), (58., "ok"), (62., "side_mismatch")):
+            with self.subTest(side_mm=side_mm):
+                frame = np.full((360, 360), 255, np.uint8)
+                dictionary = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50)
+                marker = cv2.aruco.generateImageMarker(dictionary, TAG_ID,
+                                                       round(side_mm / calib.mm_per_px))
+                size = marker.shape[0]
+                frame[180 - size // 2:180 - size // 2 + size,
+                      180 - size // 2:180 - size // 2 + size] = marker
+                _, reason = detect(frame, calib, tag_mm=50.)
+                self.assertEqual(reason, expected)
+
+    def test_canvas_offset_keeps_reported_pixels_in_field_coordinates(self):
+        calib = FieldCalibration(np.float32([[20, 20], [980, 20], [980, 980], [20, 980]]),
+                                 source_size=(1000, 1000))
+        image = np.zeros((1000, 1000, 3), np.uint8)
+        dictionary = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50)
+        marker = cv2.aruco.generateImageMarker(dictionary, TAG_ID, 40)
+        image[470:510, 470:510] = marker[:, :, None]
+        plain, reason = detect(calib.warp(image), calib)
+        self.assertIsNotNone(plain, reason)
+        bled, reason = detect(calib.warp_bleed(image), calib, offset=calib.offset)
+        self.assertIsNotNone(bled, reason)
+        np.testing.assert_allclose(plain.center_px, bled.center_px, atol=1.5)
+        self.assertAlmostEqual(plain.x_mm, bled.x_mm, delta=1.)
+        self.assertAlmostEqual(plain.heading_deg, bled.heading_deg, delta=.5)
 
 
 class ObstacleGateTest(unittest.TestCase):
@@ -622,7 +1071,7 @@ class DriveWizardTest(unittest.TestCase):
         publish()
         with patch("calibrate_drive.time", SimpleNamespace(monotonic=lambda: now, sleep=tick)), \
                 patch("calibrate_drive.cv2", Mock(waitKey=lambda _: 32, getWindowProperty=lambda *_: 1.)), \
-                patch("builtins.print"):
+                patch("builtins.print"), patch("calibrate_drive.show_status_title"):
             gains, cap, _ = measure_drive(vision, link, "ABCD", .35, .10, check_obstacles=check_obstacles)
         self.assertEqual(cap, limit)
         self.assertLess(snapshot_positions[0], .24)

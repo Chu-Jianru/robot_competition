@@ -27,15 +27,19 @@ from daily_tools import menu_text
 from field_vision import HSV, find_seam
 
 FIELD_MM = 1200.0
-DEFAULT_SIZE = 960          # 校正后边长（像素）；1.25 mm/px
+DEFAULT_SIZE = 960          # 校正后场地边长（像素）；1.25 mm/px
+# 围栏外多留的边距（毫米）。车有高度，贴墙时车顶 tag 和车身会因视差越过标定出的
+# 地面四边形；不裁剪到四边形内侧才能看见它们。120 mm 覆盖到围栏顶端的投影。
+DEFAULT_MARGIN_MM = 120.0
 
 
 @dataclass
 class FieldCalibration:
-    corners: np.ndarray      # 原图像素，依次对应校正图的左上、右上、右下、左下
+    corners: np.ndarray      # 原图像素，依次对应场地视图的左上、右上、右下、左下
     size: int = DEFAULT_SIZE
     field_mm: float = FIELD_MM
     source_size: tuple[int, int] | None = None   # 标定所用原图 (w, h)
+    margin_mm: float = DEFAULT_MARGIN_MM         # 场地之外额外保留的边距
 
     @classmethod
     def from_clicks(cls, image, clicks, *, size=DEFAULT_SIZE, field_mm=FIELD_MM):
@@ -65,17 +69,68 @@ class FieldCalibration:
     def mm_per_px(self) -> float:
         return self.field_mm / self.size
 
+    @property
+    def margin_px(self) -> float:
+        """边距在场地视图里的像素数。"""
+        return self.margin_mm / self.mm_per_px
+
+    @property
+    def offset(self) -> float:
+        """场地左上角在带边距画布里的像素坐标。"""
+        return self.margin_px
+
+    @property
+    def canvas_size(self) -> int:
+        """带边距画布的边长像素。"""
+        return int(round(self.size + 2 * self.margin_px))
+
     def homography(self) -> np.ndarray:
+        """原图 -> 场地像素（0..size，不含边距）。"""
         dst = np.array([[0, 0], [self.size, 0], [self.size, self.size], [0, self.size]], np.float32)
+        return cv2.getPerspectiveTransform(self.corners.astype(np.float32), dst)
+
+    def canvas_homography(self) -> np.ndarray:
+        """原图 -> 带边距画布像素。场地左上角落在 (offset, offset)。"""
+        off = self.offset
+        dst = np.array([[off, off], [off + self.size, off], [off + self.size, off + self.size],
+                        [off, off + self.size]], np.float32)
         return cv2.getPerspectiveTransform(self.corners.astype(np.float32), dst)
 
     def warp(self, frame: np.ndarray) -> np.ndarray:
         return cv2.warpPerspective(frame, self.homography(), (self.size, self.size),
                                    flags=cv2.INTER_LINEAR)
 
-    def px_to_mm(self, points: np.ndarray) -> np.ndarray:
-        """场地视图像素 -> 场地毫米，y 轴翻转成北为正。"""
+    def warp_bleed(self, frame: np.ndarray) -> np.ndarray:
+        """校正到带边距画布，场地四边形外侧的像素保留。
+
+        贴墙的 tag、车身和红块会因车高视差越过地面四边形，硬裁剪到四边形会
+        把它们的轮廓截掉。场地几何仍以 offset 为原点，调用方用 `to_field_px`
+        换回场地像素坐标。
+        """
+        size = self.canvas_size
+        border = cv2.BORDER_CONSTANT
+        return cv2.warpPerspective(frame, self.canvas_homography(), (size, size),
+                                   flags=cv2.INTER_LINEAR, borderMode=border,
+                                   borderValue=(0, 0, 0))
+
+    def to_field_px(self, points: np.ndarray) -> np.ndarray:
+        """带边距画布像素 -> 场地像素（可能为负或超过 size，属正常）。"""
         pts = np.asarray(points, np.float32).reshape(-1, 2)
+        return pts - self.offset
+
+    def from_field_px(self, points: np.ndarray) -> np.ndarray:
+        """场地像素 -> 带边距画布像素。"""
+        pts = np.asarray(points, np.float32).reshape(-1, 2)
+        return pts + self.offset
+
+    def px_to_mm(self, points: np.ndarray, *, offset: bool = False) -> np.ndarray:
+        """像素 -> 场地毫米，y 轴翻转成北为正。
+
+        `offset=True` 表示输入是带边距画布的像素。
+        """
+        pts = np.asarray(points, np.float32).reshape(-1, 2)
+        if offset:
+            pts = self.to_field_px(pts)
         mm = pts * self.mm_per_px
         mm[:, 1] = self.field_mm - mm[:, 1]
         return mm
@@ -86,6 +141,7 @@ class FieldCalibration:
             "size": self.size,
             "field_mm": self.field_mm,
             "source_size": list(self.source_size) if self.source_size else None,
+            "margin_mm": self.margin_mm,
         }
 
     @classmethod
@@ -95,6 +151,7 @@ class FieldCalibration:
             size=int(data.get("size", DEFAULT_SIZE)),
             field_mm=float(data.get("field_mm", FIELD_MM)),
             source_size=tuple(data["source_size"]) if data.get("source_size") else None,
+            margin_mm=float(data.get("margin_mm", DEFAULT_MARGIN_MM)),
         )
 
     def save(self, path: Path) -> None:

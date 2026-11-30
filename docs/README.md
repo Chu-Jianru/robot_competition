@@ -11,6 +11,7 @@
 - [工具与本地环境](../tools/README.md) 说明面板、PlatformIO 编译与烧录。
 - [红块训练](../training/README.md)、[数据索引](../windows/test_data/README.md)、[模型推理](../windows/models/README.md) 说明数据与检测器。
 - [自主策略设计](自主策略设计.md) 说明 Windows 策略和保留的 ROS 仿真设计。
+- [问题排查记录](问题排查记录.md) 按「现象 → 定位过程 → 原因 → 修法 → 验证数据」记录开发与现场调试中发现的问题，含视觉、底盘链路和取流，附现场截图。
 
 ## 汇报
 

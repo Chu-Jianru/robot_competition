@@ -5,7 +5,7 @@ from unittest import mock
 
 import numpy as np
 
-from onnx_blocks import boxes_to_detections, build_detector
+from onnx_blocks import boxes_to_detections, build_detector, build_live_detector
 
 
 class BoxesToDetectionsTest(unittest.TestCase):
@@ -75,6 +75,19 @@ class BuildDetectorTest(unittest.TestCase):
         fake.assert_called_once()
         self.assertIsNotNone(detector)
         self.assertIn("ONNX", label)
+
+    def test_live_mode_falls_back_when_required_model_cannot_initialize(self):
+        with mock.patch("onnx_blocks.build_detector", side_effect=RuntimeError("missing runtime")):
+            self.assertEqual(build_live_detector("onnx"), (None, "HSV"))
+
+    def test_runtime_failure_falls_back_once_without_retrying_each_frame(self):
+        model = mock.Mock(provider="CPU", **{"detect.side_effect": RuntimeError("inference failed")})
+        with mock.patch("onnx_blocks.build_detector", return_value=(model, "ONNX/CPU")):
+            live, _ = build_live_detector()
+        self.assertIsNone(live.detect(object()))
+        self.assertIsNone(live.detect(object()))
+        self.assertEqual(live.provider, "HSV")
+        model.detect.assert_called_once()
 
 
 if __name__ == "__main__":

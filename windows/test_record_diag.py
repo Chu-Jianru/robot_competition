@@ -26,8 +26,11 @@ def field_image():
     marker = cv2.aruco.generateImageMarker(
         cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50), TAG_ID, 40)
     image[750:790, 470:510] = marker[:, :, None]
+    # 两块红块都放在离 tag 140 mm 以外的地面上。原先蓝色半区的块在 tag 正下方
+    # 55 mm 处，那正是实车车轮所在的位置（实测车轮距 tag 76–107 mm），会被自车
+    # 红色部件过滤正确排除。
     image[300:316, 460:476] = (0, 0, 220)           # red block, yellow half
-    image[700:716, 460:476] = (0, 0, 220)           # red block, blue half
+    image[700:716, 200:216] = (0, 0, 220)           # red block, blue half
     return image
 
 
@@ -65,13 +68,13 @@ class FieldFrameTest(unittest.TestCase):
 
 
 class BenchFrameTest(unittest.TestCase):
-    def test_no_tag_means_no_millimetre_scale_and_no_count(self):
+    def test_no_tag_keeps_pixel_count_without_inventing_metric_geometry(self):
         image = np.full((480, 640, 3), 120, np.uint8)
         image[300:320, 300:320] = (0, 0, 220)
         result = bench_frame(image, None, 50.0, 0, 12.0, 32.0)
         self.assertFalse(result["valid"])
         self.assertFalse(result["tag_ok"])
-        self.assertEqual(result["blocks"], 0)
+        self.assertEqual(result["blocks"], 1)
         self.assertEqual(result["blocks_json"], [])
         self.assertIn("tag", result["label"])
 

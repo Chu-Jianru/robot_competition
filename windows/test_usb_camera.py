@@ -14,7 +14,7 @@ import av
 import cv2
 import numpy as np
 
-from usb_camera import (H264Decoder, LatestFrame, UsbCamera, annotate_detections,
+from usb_camera import (H264Decoder, LatestFrame, RetryingCamera, UsbCamera, annotate_detections,
                         inspect_image, prepare_image, save_snapshot)
 
 
@@ -38,6 +38,58 @@ def sample_stream():
 
 
 class CameraChecks(unittest.TestCase):
+    def test_retry_closes_previous_connection_and_keeps_frame_sequence(self):
+        cameras = []
+        recovery_reported = threading.Event()
+        first_frame = object()
+        next_frame = object()
+
+        class FakeCamera:
+            error = None
+            closed = False
+
+            def __init__(self):
+                self.stop = threading.Event()
+
+            def start(self):
+                if len(cameras) == 1:
+                    self.latest.put(first_frame)
+                    self.error = "USB stream closed"
+                else:
+                    self.latest.put(next_frame)
+
+            def close(self):
+                self.closed = True
+
+        def factory(_):
+            if cameras:
+                self.assertTrue(cameras[-1].closed)
+            camera = FakeCamera()
+            cameras.append(camera)
+            return camera
+
+        messages = []
+
+        def report(message, **_):
+            messages.append(message)
+            if "自动重连成功" in message:
+                recovery_reported.set()
+
+        camera = RetryingCamera(factory, retry_s=.01)
+        with patch("usb_camera.print", side_effect=report):
+            camera.start()
+            try:
+                self.assertTrue(recovery_reported.wait(2.))
+                frame, _, sequence = camera.latest.get()
+                self.assertIs(frame, next_frame)
+                self.assertEqual(sequence, 2)
+            finally:
+                camera.close()
+        self.assertTrue(all(item.closed for item in cameras))
+        self.assertEqual(len(messages), 2)
+        self.assertIn("USB stream closed", messages[0])
+        self.assertIn("正在自动重连", messages[0])
+
     def test_selects_physical_phone_when_an_emulator_is_running(self):
         camera = UsbCamera(".")
 

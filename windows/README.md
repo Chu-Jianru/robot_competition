@@ -18,7 +18,7 @@
 ## 配置与数据
 
 - `field_calib.json` 为本机场地四角标定。菜单取流使用 `--rotate 90 --max-size 1280`，本机为 960×1280。机位、旋转、变焦或分辨率变化后重新标定。
-- `task_drive.json` 为本车运动换算、端口与轮位配置，由菜单 11 生成。旧版 PWM 参数需要重新标定到编码器计数单位。
+- `task_drive.json` 可由菜单 11 生成。自主任务读取其中的端口和轮位，缺省为 COM6 / CBDA。
 - `detection_flags.json` 保存菜单 14 的障碍开关，缺失时默认开启。
 - `red_block_profile.json` 保存 HSV 配置。车顶 tag 默认读取 `tag_detector.TAG_ID`，当前为 `DICT_4X4_50`、ID 7、黑框 50 mm。
 - [tags/aruco_4x4_50_50mm_A4.pdf](tags/aruco_4x4_50_50mm_A4.pdf) 为打印图纸，[make_tags.py](tags/make_tags.py) 为生成器。打印保持实际尺寸，标记上边朝车头，贴平并减少反光。
@@ -30,7 +30,11 @@
 
 `onnx_blocks.build_detector()` 是任务、台架与连续帧诊断的共用选择入口。`--detector auto` 在模型文件存在时使用 ONNX，缺失时使用 HSV；`--detector hsv` 强制 HSV，`--detector onnx` 显式要求模型。`--onnx-device auto|gpu|cpu` 选择任务推理后端，启动日志显示实际后端。
 
-场地模式经透视校正、围栏内沿裁剪、归属判断和重叠去重后交给策略；台架模式用 tag 尺度做毫米筛选。二者共用检测器，处理条件各有范围。旧照片的曝光补检与批处理工具仍用于离线回归。
+场地模式经透视校正、围栏内沿裁剪、归属判断和重叠去重后交给策略。场地、Tag 和红块会分别显示。场地标定不可用时，显示原图上的像素识别。台架模式在 Tag 尺度可用时做毫米筛选。实时工具遇到 ONNX 初始化或推理错误会切换到 HSV。
+
+取图窗口在 USB 丢失时保留并后台重连。同一时间只启动一个相机客户端。菜单 13 的键盘遥控与相机分别运行。菜单 10 丢失可靠位姿或底盘连接时停车并保留预览，恢复后按空格重新规划，90 秒时限继续。
+
+校正图带 120 mm 边距（`FieldCalibration.margin_mm`，画布 1152×1152，场地仍为 960×960 居中）。车有高度，贴墙时车顶 tag、车身和贴墙红块会因视差越过标定出的地面四边形；裁剪到四边形内侧会把它们整块丢掉或把轮廓截短，使策略低估墙边那一堆。`warp()` 仍返回不带边距的场地视图供几何计算使用，`warp_bleed()` 返回带边距画布供 tag、红块和障碍检测使用。`pose_tag.detect` 的 `offset` 参数把画布像素换回场地坐标，`side_tol` 为 0.20（实测 tag 投影边长比标称值约大 9%–18%，车越靠边越大）。
 
 模型训练、数据导入、标注与对比统一见 [训练说明](../training/README.md)。模型与 HSV 的正式对比和实机场景验收仍待完成。
 
@@ -46,6 +50,8 @@
 
 ## 保留的联调工具
 
-[nav_servo.py](nav_servo.py) 为定时 `MECANUM` 脉冲联调入口，含独立纯 Python `--sim` 模式。其 `mm_per_percent_second`、`deg_per_percent_second` 默认值仍需实测；连续轮速闭环任务由 `run_task.py` 执行，运动配置由菜单 11 保存。
+[nav_servo.py](nav_servo.py) 为定时 `MECANUM` 脉冲联调入口，含独立纯 Python `--sim` 模式。其 `mm_per_percent_second`、`deg_per_percent_second` 默认值仍需实测。[run_task.py](run_task.py) 通过 `MECANUM_STREAM` 直接发送策略生成的 PWM 占空比，[keyboard_drive.py](keyboard_drive.py) 通过 `MECANUM_MANUAL` 发送键盘选择的占空比。
+
+自主清扫和键盘遥控移动时，混控后每个轮子的占空比绝对值须在 **60–100%**，停车时四轮归零。自主清扫贴墙和微调时缩短驱动租期，每次下发前使用新画面检查净空。
 
 ROS 适配位于 `src/`，Gazebo 模型位于 `competition_robot/`，h15 仿真保持暂停。现场标定与完整比赛能力的验收记录统一维护在根目录交接说明中。

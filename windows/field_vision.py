@@ -24,22 +24,31 @@ HSV = {
 
 
 def find_seam(blue, yellow):
-    """Require an observed, approximately horizontal blue/yellow transition."""
+    """Require an observed, approximately horizontal blue/yellow transition.
+
+    采样区避开画面最上方 1/6：车、工具和杂物通常停在那里，会把黄色地面盖住。
+    原来在 `height//12 ~ height//4` 取样，几台车正好压住这段，逐列检查时
+    这些列全部判失败，整张图就报「无法确认蓝黄分界线」——即使分界线本身
+    清晰可见。实测该区黄占比只有 0.64，下移到 `height//4 ~ height//2` 后是 0.97。
+    """
     height, width = blue.shape
+    # 上方取样带去车辆遮挡；下方取蓝区中段，那里极少有东西。
+    north_band = slice(height // 4, height // 2)
+    south_band = slice(3 * height // 5, 4 * height // 5)
     seams = []
     for x in np.linspace(.08, .92, 9) * width:
         half = width // 30
         band = slice(int(x) - half, int(x) + half)
         b = (blue[:, band] > 0).mean(axis=1)
         y = (yellow[:, band] > 0).mean(axis=1)
-        if y[height//12:height//4].mean() < .6 or b[3*height//4:11*height//12].mean() < .6:
+        if y[north_band].mean() < .6 or b[south_band].mean() < .6:
             continue
         lo, hi = height * 2 // 5, height * 3 // 5
         south = np.flatnonzero(b[lo:hi] > .65)
         north = np.flatnonzero(y[lo:hi] > .65)
         if south.size and north.size and 0 < south[0] - north[-1] <= height * .03:
             seams.append(lo + (south[0] + north[-1]) / 2)
-    if len(seams) < 6 or np.ptp(seams) > height * .025:
+    if len(seams) < 5 or np.ptp(seams) > height * .025:
         return None
     seam = float(np.median(seams))
     return seam if abs(seam - height / 2) <= height * .025 else None
@@ -240,6 +249,18 @@ def _blobs(
         center = image_to_world(homography, [(px, py)])[0]
         if abs(float(center[0])) > FIELD_HALF + 0.02 or abs(float(center[1])) > FIELD_HALF + 0.05:
             continue
+        # 轮廓在世界坐标里的真实朝向与真实半宽高。`box` 是源图里的最小外接
+        # 旋转矩形，换到世界坐标后边长不变、但会被轴旋转。取较长边的方向作朝向，
+        # 这样车体斜着停时画出来的框能贴合轮廓，而不是轴对齐的包围盒。
+        edges = world_box[[1, 2], :] - world_box[[0, 1], :]
+        lengths = np.linalg.norm(edges, axis=1)
+        long_edge = edges[int(np.argmax(lengths))]
+        angle = float(np.arctan2(long_edge[1], long_edge[0]))
+        # 让 angle 落在 (-pi/2, pi/2]：矩形旋转 180° 等价。
+        if angle > np.pi / 2:
+            angle -= np.pi
+        elif angle <= -np.pi / 2:
+            angle += np.pi
         found.append(
             {
                 "xy": (float(center[0]), float(center[1])),
@@ -249,6 +270,10 @@ def _blobs(
                     float(np.max(world_box[:, 0]) - np.min(world_box[:, 0])) / 2.0,
                     float(np.max(world_box[:, 1]) - np.min(world_box[:, 1])) / 2.0,
                 ),
+                # 沿轮廓自身两轴的半宽高，配合 `angle` 使用。`short` / `long` 是
+                # world_box 的完整边长（不是半宽），这里才第一次取半值。
+                "oriented_half": (float(short) / 2.0, float(long) / 2.0),
+                "angle": angle,
             }
         )
     return found
@@ -353,21 +378,8 @@ class FieldLock:
         return float(self.bias)
 
 
-def detect_field(bgr: np.ndarray, lock: Optional[FieldLock] = None) -> Dict:
-    """仅计算场地与车体；不检测红块，也不统计己方物块数量。"""
-    empty = {
-        "obstacles": [],
-        "robot": None,
-        "homography": None,
-        "field_px": None,
-        "robot_px": None,
-        "obstacle_extents": [],
-        "boundary_y": 0.0,
-    }
-    if bgr is None or bgr.size == 0:
-        return empty
-
-    hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
+def floor_geometry(hsv, lock=None):
+    """Find the visible two-colour floor independently of any marker or blocks."""
     blue = _mask(hsv, *HSV["blue"])
     yellow = _mask(hsv, *HSV["yellow"])
     field = cv2.bitwise_or(blue, yellow)
@@ -378,17 +390,32 @@ def detect_field(bgr: np.ndarray, lock: Optional[FieldLock] = None) -> Dict:
     blue_xy = _centroid(blue)
     yellow_xy = _centroid(yellow)
     if corners is None or blue_xy is None or yellow_xy is None:
-        return empty
+        return None
     axes = _axes_from_colors(blue_xy, yellow_xy)
     if axes is None:
-        return empty
+        return None
     paired = _pair_corners(corners, *axes)
     if paired is None:
-        return empty
+        return None
     src, dst = paired
     if lock is not None:
         src = lock.corners_of(src)
-    homography = cv2.getPerspectiveTransform(src, dst)
+    return src, cv2.getPerspectiveTransform(src, dst), blue, yellow
+
+
+def detect_field(bgr: np.ndarray, lock: Optional[FieldLock] = None) -> Dict:
+    """仅计算场地与车体；不检测红块，也不统计己方物块数量。"""
+    empty = {
+        "obstacles": [], "robot": None, "homography": None, "field_px": None,
+        "robot_px": None, "obstacle_extents": [], "boundary_y": 0.0,
+    }
+    if bgr is None or bgr.size == 0:
+        return empty
+    hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
+    floor = floor_geometry(hsv, lock)
+    if floor is None:
+        return empty
+    src, homography, blue, yellow = floor
 
     magenta = _mask(hsv, *HSV["magenta"])
     cyan = _mask(hsv, *HSV["cyan"])
@@ -536,8 +563,16 @@ def _remove_specular_glare(hsv, unknown):
 def _obstacles(hsv, homography, field_src, bias: float, robot_xy, *,
                robot_outline_px=None, robot_outline_pad_px=0,
                floor_seam_px=None, own_evidence_region=None,
-               block_contours=()) -> Tuple[List[Point], List[Point]]:
-    """场地里比物块大、又不是红块和己方色标的物体。车自己身上的绿色和灰铲不算。"""
+               block_contours=(), shapes: Optional[List] = None) -> Tuple[List[Point], List[Point]]:
+    """场地里比物块大、又不是红块和己方色标的物体。车自己身上的绿色和灰铲不算。
+
+    所有像素参数（`hsv`、`field_src`、`robot_outline_px`、`own_evidence_region`、
+    `block_contours`、`floor_seam_px`）必须与 `homography` 属于同一像素坐标系，
+    返回值始终是场地米坐标。
+
+    传入 `shapes` 列表时会按同样顺序填入 `(angle, half_long, half_short)`——
+    轮廓自身朝向与沿该朝向的半宽高，供可视化画贴合车体的旋转矩形使用。
+    """
     height, width = hsv.shape[:2]
     inside = np.zeros((height, width), np.uint8)
     cv2.fillConvexPoly(inside, np.asarray(field_src, np.int32), 255)
@@ -582,11 +617,18 @@ def _obstacles(hsv, homography, field_src, bias: float, robot_xy, *,
         other = _remove_specular_glare(hsv, other)
     points = []
     extents = []
+    angles = []
     for blob in _blobs(other, homography, 0.035, 0.40, min_area_px=45.0, required_pixels=dark_core):
         x, y = blob["xy"]
         y -= bias
         points.append((x, y))
         extents.append(blob["half"])
+        # 轮廓自身朝向 & 沿该朝向的半宽高（短边, 长边），仅供可视化。
+        short_half, long_half = blob["oriented_half"]
+        angles.append((blob["angle"], long_half, short_half))
+    if shapes is not None:
+        shapes.clear()
+        shapes.extend(angles)
     return points, extents
 
 

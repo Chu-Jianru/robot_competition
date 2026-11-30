@@ -13,7 +13,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from chassis_link import (CHASSIS_CAPS, HOLD_CAPS, HOLD_RELEASE_CAPS, MANUAL_CAPS,
+from chassis_link import (CHASSIS_CAPS, FULL_PWM_STREAM_CAPS, HOLD_CAPS, HOLD_RELEASE_CAPS, MANUAL_CAPS,
                           SPEED_STREAM_CAPS, STREAM_CAPS, ChassisError, ChassisLink)  # noqa: E402
 
 
@@ -120,6 +120,71 @@ class StreamTest(unittest.TestCase):
         with self.assertRaisesRegex(ChassisError, "CHASSIS_STREAM"):
             old._handle_line(CHASSIS_CAPS, self.now)
         self.assertFalse(old.ready)
+
+        limited = ChassisLink("FAKE", strict=True, require_full_pwm=True)
+        limited._phase = "CAPS"
+        limited._handle_line(STREAM_CAPS, self.now)
+        with self.assertRaisesRegex(ChassisError, "100%"):
+            limited._handle_line(CHASSIS_CAPS, self.now)
+        self.assertFalse(limited.ready)
+
+    def test_missed_renewal_sends_stop_before_lease_expires(self):
+        """Use menu 10's flags and skip its first scheduled background renewal."""
+        link = ChassisLink("FAKE", clock=lambda: self.now, strict=True,
+                           require_full_pwm=True, stream_pipeline=True, renew_stream=True)
+        link._device = self.peer
+        link._phase = "CAPS"
+        link._handle_line(STREAM_CAPS, self.now)
+        link._handle_line(FULL_PWM_STREAM_CAPS, self.now)
+        link._handle_line(CHASSIS_CAPS, self.now)
+        link._handle_line("LAYOUT CONFIGURED=1 ORDER=ADBC SIGNS=1,1,1,1 TYPE=X", self.now)
+        self.assertEqual(self.peer.sent[-1], "STATUS")
+        link._handle_line("STOPPED ALL", self.now)
+        with self.assertRaisesRegex(ValueError, "100"):
+            link.stream(71, 20, -10, valid_until=1.30)
+        for duty in ((67, 4, 4), (50, 50, 0)):
+            with self.subTest(duty=duty), self.assertRaisesRegex(ValueError, "60%"):
+                link.stream(*duty, valid_until=1.30)
+        self.assertTrue(link.stream(80, 15, -5, valid_until=1.30))
+        link._service(self.now)
+        self.assertEqual(self.peer.sent[-1], "MECANUM_STREAM 80 15 -5 150")
+        link._handle_line("STREAM_OK", 1.02)
+        # The original 150 ms lease is still active. A new target must not
+        # overtake STOP once the service loop has missed the renewal window.
+        self.now = 1.115
+        self.assertTrue(link.stream(65, 0, 0, valid_until=1.40))
+        link._service(self.now)
+        self.assertEqual(self.peer.sent[-1], "STOP")
+        self.assertFalse(link.stream(65, 0, 0, valid_until=1.40))
+        self.now = 1.14
+        link._handle_line("STOPPED command", self.now)
+        self.assertEqual(link.stream_outputs, ())
+        self.assertTrue(link.stream(65, 0, 0, valid_until=1.40))
+        link._service(self.now)
+        self.assertEqual(self.peer.sent[-1], "MECANUM_STREAM 65 0 0 150")
+
+    def test_short_lease_waits_for_new_input_and_stops_with_time_to_spare(self):
+        self.link._stream_pipeline = self.link._renew_stream = True
+        self.assertTrue(self.link.stream(20, 0, 0, valid_until=1.165))
+        self.link._service(self.now)
+        initial_count = len(self.peer.sent)
+        self.assertTrue(self.peer.sent[-1].startswith("MECANUM_STREAM 20 0 0 "))
+        lease_ms = int(self.peer.sent[-1].split()[-1])
+        self.assertIn(lease_ms, (124, 125))
+
+        self.now = 1.055
+        self.link._service(self.now)
+        self.assertEqual(len(self.peer.sent), initial_count)
+        self.now = 1.09
+        self.link._service(self.now)
+        self.assertEqual(self.peer.sent[-1], "STOP")
+        self.assertGreater(1. + lease_ms / 1000 - self.now, .03)
+
+    def test_firmware_watchdog_stop_still_aborts(self):
+        self.link._stream_pipeline = self.link._renew_stream = True
+        with self.assertRaisesRegex(ChassisError, "STOPPED stream_timeout"):
+            self.link._handle_line("STOPPED stream_timeout", self.now)
+        self.assertEqual(self.link.stream_trace[-1], (self.now, "RX STOPPED stream_timeout"))
 
     def test_updates_replace_unsent_target_and_renew_without_a_stop(self):
         self.assertTrue(self.link.stream(20, 2, -4, valid_until=1.35))
@@ -405,25 +470,27 @@ class ChassisLinkTest(unittest.TestCase):
         link._phase = "READY"
         link._next_ok = 10.0
         self.assertTrue(link.supports_manual)
-        self.assertTrue(link.manual(20, 0, 0))
+        with self.assertRaisesRegex(ValueError, "60%"):
+            link.manual(59, 0, 0)
+        self.assertTrue(link.manual(60, 0, 0))
         link._service(now[0])
         link.renew_manual()
-        self.assertTrue(link.manual(-20, 0, 0))
+        self.assertTrue(link.manual(-60, 0, 0))
         link._service(now[0])
         self.assertTrue(link.manual(0, 0, 0))
         link._service(now[0])
         link.renew_manual()
-        self.assertTrue(link.manual(0, 20, 0))
+        self.assertTrue(link.manual(0, 60, 0))
         link._service(now[0])
         link.renew_manual()
         link._service(now[0])
-        self.assertEqual(fake.sent, ["MECANUM_MANUAL 20 0 0", "MECANUM_MANUAL -20 0 0",
-                                     "MECANUM_MANUAL 0 0 0", "MECANUM_MANUAL 0 20 0", "MECANUM_KEEP"])
+        self.assertEqual(fake.sent, ["MECANUM_MANUAL 60 0 0", "MECANUM_MANUAL -60 0 0",
+                                     "MECANUM_MANUAL 0 0 0", "MECANUM_MANUAL 0 60 0", "MECANUM_KEEP"])
 
     def test_expired_manual_command_sends_neutral_instead_of_motion(self):
         link, fake, now = self.make_manual_link()
         link._supports_manual = True
-        self.assertTrue(link.manual(20, 0, 0))
+        self.assertTrue(link.manual(60, 0, 0))
         now[0] += .16
         link._service(now[0])
         link._service(now[0])
@@ -545,6 +612,36 @@ class ChassisLinkTest(unittest.TestCase):
 
 
 class HandshakeFailureTest(unittest.TestCase):
+    def test_serial_open_returning_after_cancellation_never_sends_a_command(self):
+        fake = FakeFirmware()
+
+        def open_serial(**_):
+            link._stop_event.set()
+            return fake
+
+        link = ChassisLink("FAKE", serial_factory=open_serial)
+        link._run()
+        self.assertTrue(fake.closed)
+        self.assertEqual(fake.sent, [])
+
+    def test_keyboard_uses_ping_for_heartbeat_after_the_initial_status(self):
+        class ManualFirmware(FakeFirmware):
+            def _handle(self, line):
+                if line == "CAPS":
+                    self._emit(MANUAL_CAPS)
+                super()._handle(line)
+
+        fake = ManualFirmware()
+        link = ChassisLink("FAKE", serial_factory=lambda **_: fake,
+                           strict=True, require_manual=True, heartbeat_s=.05)
+        link.start()
+        try:
+            self.assertTrue(link.wait_ready(1))
+            self.assertTrue(wait_until(lambda: fake.sent.count("PING") >= 2, timeout=1))
+            self.assertEqual(fake.sent.count("STATUS"), 1)
+        finally:
+            link.close()
+
     def test_unresponsive_device_times_out(self):
         class Silent:
             def write(self, data):
@@ -557,11 +654,37 @@ class HandshakeFailureTest(unittest.TestCase):
                 pass
 
         link = ChassisLink("FAKE", serial_factory=lambda **_: Silent(),
-                           connect_timeout_s=0.2, heartbeat_s=0.05)
+                           connect_timeout_s=30.0, heartbeat_s=0.05)
         link.start()
         try:
-            with self.assertRaises(ChassisError):
-                link.wait_ready(2.0)
+            with self.assertRaisesRegex(ChassisError, "一条回包都没收到"):
+                link.wait_ready(0.5)
+        finally:
+            link.close()
+
+    def test_timeout_reports_the_phase_it_stalled_in(self):
+        class StallsAfterWho:
+            """回 WHO，但不回 MODE_OK，卡在 MODE 阶段。"""
+
+            def __init__(self):
+                self.rx = b"UNIFIED_ROBOT 1 mode=DRY_RUN\r\n"
+
+            def write(self, data):
+                return len(data)
+
+            def readline(self):
+                line, self.rx = self.rx, b""
+                return line
+
+            def close(self):
+                pass
+
+        link = ChassisLink("FAKE", serial_factory=lambda **_: StallsAfterWho(),
+                           connect_timeout_s=30.0, heartbeat_s=0.05)
+        link.start()
+        try:
+            with self.assertRaisesRegex(ChassisError, "停在 MODE 阶段，已收到 1 条回包"):
+                link.wait_ready(0.5)
         finally:
             link.close()
 

@@ -107,3 +107,32 @@ def build_detector(kind: str = "auto", model=DEFAULT_MODEL, device: str = "auto"
     if not quiet:
         print(f"红块检测：ONNX {model}（后端 {detector.provider}）", flush=True)
     return detector, f"ONNX/{detector.provider}"
+
+
+class LiveBlockDetector:
+    """Use the caller's HSV path if the optional model stops producing results."""
+
+    def __init__(self, detector):
+        self.detector = detector
+
+    @property
+    def provider(self):
+        return self.detector.provider if self.detector is not None else "HSV"
+
+    def detect(self, image):
+        if self.detector is not None:
+            try:
+                return self.detector.detect(image)
+            except Exception as error:
+                self.detector = None
+                print(f"ONNX 推理失败，已切换 HSV 红块检测：{error}", flush=True)
+        return None
+
+
+def build_live_detector(kind="auto", model=DEFAULT_MODEL, device="auto"):
+    try:
+        detector, label = build_detector(kind, model, device)
+    except Exception as error:
+        print(f"ONNX 无法启动，使用 HSV 红块检测：{error}", flush=True)
+        return None, "HSV"
+    return (LiveBlockDetector(detector) if detector is not None else None), label

@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import time
 
+from vision_status import vision_wait_reason
+
 WINDOW_TITLE = "遥控检测 | 场地分界 · tag 7 · 红块归属 · 障碍"
 DISPLAY_PX = 600
 REFRESH_MS = 100
@@ -39,7 +41,17 @@ def view_caption(scene, label, now, stale_s):
         return label or "正在等待手机画面…"
     age_ms = 1000 * (now - scene["stamp"])
     if not scene.get("valid"):
-        return f"{label}  ·  帧龄 {age_ms:.0f} ms"
+        observations = []
+        if scene.get("field_visible"):
+            observations.append("已识别场地")
+        if scene.get("red_count"):
+            observations.append(f"红块 {scene['red_count']} 个")
+        if scene.get("tag_ids"):
+            observations.append("Tag " + ", ".join(map(str, scene["tag_ids"])))
+        if scene.get("obstacle_count"):
+            observations.append(f"障碍候选 {scene['obstacle_count']} 个")
+        reason = vision_wait_reason(label, scene)
+        return "  ·  ".join(filter(None, [reason, *observations, f"帧龄 {age_ms:.0f} ms"]))
     side = "蓝区" if scene["home_side"] == "blue" else "黄区"
     own = sum(1 for block in scene["blocks"] if block[4])
     text = (f"己方{side}  ·  红块 {len(scene['blocks'])} 个（己方 {own}）"
@@ -64,6 +76,7 @@ class RemoteView:
         self.caption = None
         self.photo = None
         self.reported = None
+        self.vision_notice = None
         self.opened_at = time.monotonic()
         self.closed = False
 
@@ -72,8 +85,7 @@ class RemoteView:
              max_size=None, detect_obstacles=None):
         """按任务入口的默认取流/检测参数启动相机和视觉线程。
 
-        场地标定、手机取流或 ONNX 依赖不可用时抛出异常，由调用方决定是否
-        仍然只做遥控。`detect_obstacles` 为 None 时按 `detection_flags.json`
+        相机连接在后台重试，场地标定缺失时仍显示像素识别。`detect_obstacles` 为 None 时按 `detection_flags.json`
         （菜单 14 的开关，当前关闭）。
         """
         import run_task
@@ -91,7 +103,7 @@ class RemoteView:
         options.detector = detector
         options.rotate = None if rotate in (None, "auto") else int(rotate)
         obstacles = obstacles_enabled() if detect_obstacles is None else detect_obstacles
-        calib = run_task.load_calibration(options.calibration)
+        calib = run_task.optional_calibration(options.calibration)
         facing = "auto" if options.rotate is None else f"{options.rotate}°"
         size = tuple(getattr(calib, "source_size", None) or ())
         print(f"检测窗口：相机朝向 {facing}，场地标定 {'×'.join(map(str, size)) or '未知'}"
@@ -160,14 +172,19 @@ class RemoteView:
         import cv2
 
         now = time.monotonic()
-        problem = self.vision.error or self.vision.camera.error
+        problem = self.vision.error
         if problem:
             self.caption.set(f"检测已停止：{problem}（遥控仍可用）")
             self._show_status(f"检测已停止\n{problem}\n\n遥控仍可用")
             self._report(problem)
             self.stop_detection()
             return
-        snapshot = self.vision.latest
+        camera_problem = self.vision.camera.error
+        if camera_problem:
+            self.caption.set("手机取流等待重连，键盘可独立使用")
+            self._show_status(f"{camera_problem}\n\n重连后自动显示画面")
+            return
+        snapshot = self.vision.display_latest
         if snapshot is None:
             waited = now - self.opened_at
             self.caption.set(f"正在等待手机画面（{waited:.0f} 秒）…")
@@ -182,6 +199,13 @@ class RemoteView:
         self.photo = photo
         self._show_status("")
         self.caption.set(view_caption(scene, label, now, self.stale_s))
+        reason = "" if scene["valid"] else vision_wait_reason(label, scene)
+        if reason != self.vision_notice:
+            if reason:
+                print(f"遥控检测 · {reason} 可用的识别仍会显示。", flush=True)
+            elif self.vision_notice:
+                print("遥控检测 · 场地分界和车顶位姿已恢复。", flush=True)
+            self.vision_notice = reason
 
     def _show_status(self, text):
         """没画面时把原因写在画面中间；有画面时清空这行字。"""

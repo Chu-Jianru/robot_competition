@@ -108,7 +108,7 @@ def field_frame(image, calib, stamp, detector=None):
         "instance_area": stats.get("instance_area") or "",
         "splits": stats.get("splits", 0),
         "dropped": stats.get("dropped", 0),
-        "blocks": len(blocks),
+        "blocks": scene.get("red_count", len(blocks)) if not scene["valid"] else len(blocks),
         "own": sum(1 for block in blocks if block[4]),
         "ms": round(elapsed, 1),
         "blocks_json": blocks,
@@ -122,11 +122,15 @@ def bench_frame(image, red_config, tag_mm, tag_id, min_mm, max_mm, detector=None
     from red_blocks import detect_red_blocks, filter_by_size_mm
     began = time.perf_counter()
     gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
-    tag_pts, found_id, side_px = find_tag(gray, tag_id)
+    try:
+        tag_pts, found_id, side_px = find_tag(gray, tag_id)
+    except (AttributeError, cv2.error):
+        tag_pts = found_id = side_px = None
     scale = tag_mm / side_px if tag_pts is not None and side_px else None
     # Same detector choice as the competition run: ONNX when a model exists.
-    candidates = detector.detect(image) if detector is not None \
-        else detect_red_blocks(image, red_config)
+    candidates = detector.detect(image) if detector is not None else None
+    if candidates is None:
+        candidates = detect_red_blocks(image, red_config)
     kept: list = []
     rejected: list = []
     if scale is not None:
@@ -155,7 +159,7 @@ def bench_frame(image, red_config, tag_mm, tag_id, min_mm, max_mm, detector=None
         "instance_area": "",
         "splits": "",
         "dropped": len(rejected),
-        "blocks": len(blocks),
+        "blocks": len(candidates) if scale is None else len(blocks),
         "own": len(blocks),
         "ms": round(elapsed, 1),
         "blocks_json": blocks,
@@ -314,23 +318,23 @@ def main() -> int:
     parser.add_argument("--out", type=Path, help="默认 windows/captures_hi/diag_<时间>")
     args = parser.parse_args()
 
-    mode = "bench" if args.bench or not args.config.exists() else "field"
-    if mode == "bench" and not args.bench:
-        print(f"没有场地标定 {args.config}，改用台架模式（tag 尺寸换算 mm/px）。")
+    from run_task import optional_calibration
+    calib = None if args.bench else optional_calibration(args.config)
+    mode = "field" if calib is not None else "bench"
 
     out_dir = args.out or (HERE / "captures_hi" / time.strftime("diag_%Y%m%d_%H%M%S"))
     out_dir.mkdir(parents=True, exist_ok=True)
     print(f"模式：{mode}；输出：{out_dir}；时长 {args.secs:.0f} s，分析 {args.detect_hz:.0f} Hz")
 
-    calib = None
     red_config = None
     if mode == "field":
-        from field_view import FieldCalibration
-        calib = FieldCalibration.load(args.config)
         print(f"场地标定 {args.config} -> {calib.size}x{calib.size}，{calib.mm_per_px:.3f} mm/px")
     else:
         from red_blocks import load_red_config
-        red_config = load_red_config(args.profile) if args.profile.exists() else None
+        try:
+            red_config = load_red_config(args.profile)
+        except (OSError, ValueError, TypeError) as error:
+            print(f"红块配置不可用，使用默认 HSV：{error}", flush=True)
         print(f"台架：红块配置 {args.profile} (exists={args.profile.exists()})；"
               f"tag {args.tag_mm:.0f} mm；毫米筛 {args.min_mm:.0f}–{args.max_mm:.0f} mm")
 
@@ -347,8 +351,8 @@ def main() -> int:
         stabilizer = BlockStabilizer()
     # Same detector rule as the competition entry point, so this diagnostic
     # reports what the real run would actually see.
-    from onnx_blocks import build_detector
-    detector, detector_label = build_detector(
+    from onnx_blocks import build_live_detector
+    detector, detector_label = build_live_detector(
         getattr(args, "detector", "auto"),
         getattr(args, "onnx_model", None) or (HERE / "models" / "red_block.onnx"),
         getattr(args, "onnx_device", "auto"))
@@ -360,7 +364,8 @@ def main() -> int:
         while time.monotonic() - started < args.secs:
             now = time.monotonic()
             if camera.error:
-                raise RuntimeError(camera.error)
+                print(f"取流已中断，写出已记录的部分：{camera.error}", flush=True)
+                break
             frame, received_at, sequence = camera.latest.get()
             if frame is None or sequence == last_sequence:
                 time.sleep(0.005)

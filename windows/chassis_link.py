@@ -29,6 +29,7 @@ MANUAL_CAPS = "CHASSIS_MANUAL LEASE_MS=250"
 MANUAL_PREFIX = "MECANUM_MANUAL "
 MANUAL_KEEP = "MECANUM_KEEP"
 STREAM_CAPS = "CHASSIS_STREAM LEASE_MS=150"
+FULL_PWM_STREAM_CAPS = "CHASSIS_PWM_STREAM MAX_DUTY=100"
 STREAM_PREFIX = "MECANUM_STREAM "
 SPEED_STREAM_CAPS = "CHASSIS_SPEED_STREAM LEASE_MS=150"
 SPEED_STREAM_PREFIX = "SPEED_STREAM "
@@ -37,6 +38,13 @@ STREAM_MIN_MS = 60
 STREAM_SEND_MARGIN_S = .04
 STREAM_RENEW_INTERVAL_S = .05
 MAX_PULSE_MS = 60_000
+MIN_WHEEL_PWM = 60
+
+
+def wheel_pwm(forward, left, ccw):
+    """PWM before channel remapping, in firmware FL/FR/RL/RR order."""
+    return (forward - left - ccw, forward + left + ccw,
+            forward + left - ccw, forward - left + ccw)
 
 
 class ChassisError(RuntimeError):
@@ -50,7 +58,8 @@ class ChassisLink:
                  serial_factory=None, heartbeat_s=0.7, cooldown_s=1.05,
                  connect_timeout_s=8.0, reply_timeout_s=2.5, clock=time.monotonic,
                  strict=False, recover_cooldown=False, require_stream=False,
-                 require_speed_stream=False, stream_pipeline=False, renew_stream=False):
+                 require_speed_stream=False, require_full_pwm=False, require_manual=False,
+                 stream_pipeline=False, renew_stream=False):
         self.port = port
         self.layout = layout
         self.baudrate = baudrate
@@ -61,8 +70,10 @@ class ChassisLink:
         self.clock = clock
         self.strict = strict
         self._recover_cooldown = recover_cooldown
-        self._require_stream = require_stream or require_speed_stream
+        self._require_stream = require_stream or require_speed_stream or require_full_pwm
         self._require_speed_stream = require_speed_stream
+        self._require_full_pwm = require_full_pwm
+        self._require_manual = require_manual
         self._stream_pipeline = stream_pipeline
         self._renew_stream = renew_stream
         self._stream_prefix = SPEED_STREAM_PREFIX if require_speed_stream else STREAM_PREFIX
@@ -83,6 +94,7 @@ class ChassisLink:
         self._supports_manual = False
         self._manual_active = False
         self._supports_stream = False
+        self._pwm_stream_limit = 40
         self._supports_speed_stream = False
         self._speed_info = None
         self._encoder_sample = None
@@ -104,6 +116,7 @@ class ChassisLink:
         self._last_stop = None
         self._enc = {}
         self.events = deque(maxlen=200)
+        self.stream_trace = deque(maxlen=80)
 
     # ---------- 对外接口 ----------
 
@@ -219,7 +232,20 @@ class ChassisLink:
             if self.error:
                 raise ChassisError(self.error)
             time.sleep(0.02)
-        raise ChassisError(f"{timeout_s:.0f} s 内未完成 MODE/LAYOUT 握手")
+        raise self.connection_timeout(timeout_s)
+
+    def connection_timeout(self, timeout_s):
+        # 区分「端口没打开」「打开了但设备一声不响」「回包打错阶段」：
+        # 三种情况的现场处理办法完全不同，不能都报一句握手指令超时。
+        with self._lock:
+            phase, replies, opened = self._phase, len(self.events), self._device is not None
+        if replies:
+            detail = f"停在 {phase} 阶段，已收到 {replies} 条回包"
+        elif opened:
+            detail = "端口已打开但一条回包都没收到"
+        else:
+            detail = "串口还没打开完成（蓝牙端口连接慢或被占用）"
+        return ChassisError(f"{timeout_s:.0f} s 内未完成 MODE/LAYOUT 握手（{detail}）")
 
     @staticmethod
     def _validate_axes(forward, left, ccw):
@@ -276,6 +302,8 @@ class ChassisLink:
         axes = (forward, left, ccw)
         if sum(value != 0 for value in axes) > 1:
             raise ValueError("键盘遥控每次只能使用一个轴")
+        if any(axes) and max(map(abs, axes)) < MIN_WHEEL_PWM:
+            raise ValueError(f"遥控占空比至少为 {MIN_WHEEL_PWM}%")
         with self._lock:
             if not self._ready or not self._supports_manual or self._stop_sent_at is not None:
                 return False
@@ -306,9 +334,12 @@ class ChassisLink:
                     return False
                 limit = self._speed_info[0]
             else:
-                limit = 40
+                limit = self._pwm_stream_limit
             if not 0 < sum(map(abs, axes)) <= limit:
                 raise ValueError(f"连续混控目标必须非零，三轴绝对值之和不得超过 {limit}")
+            if not self._require_speed_stream and limit == 100:
+                if min(map(abs, wheel_pwm(*axes))) < MIN_WHEEL_PWM:
+                    raise ValueError(f"混控后每个轮子的占空比至少为 {MIN_WHEEL_PWM}%")
             send_by = valid_until - STREAM_SEND_MARGIN_S
             if (not self._ready or not (self._supports_stream or self._supports_speed_stream)
                     or self._stop_sent_at is not None
@@ -333,6 +364,9 @@ class ChassisLink:
     def _queue_stop(self, now, command="STOP"):
         # Caller holds _lock.
         self._stream_renewal = None
+        # STOP supersedes the stream acknowledgement deadline.
+        self._stream_reply_by = None
+        self._stream_written = self._stream_confirmed = None
         self._pending = command
         self._send_by = None
         self._pulse_ms = 0
@@ -367,7 +401,7 @@ class ChassisLink:
     # ---------- 后台线程 ----------
 
     def _open(self):
-        timeout = 0.015 if self.strict else 0.05
+        timeout = 0.005 if self._renew_stream else (0.015 if self.strict else 0.05)
         if self._factory is not None:
             return self._factory(port=self.port, baudrate=self.baudrate,
                                  timeout=timeout, write_timeout=0.2)
@@ -380,12 +414,14 @@ class ChassisLink:
         try:
             device = self._open()
             with self._lock:
-                self._device = device
-                self._last_reply = self.clock()
-            self._write("WHO")
-            with self._lock:
-                self._phase = "CONNECT"
-                self._phase_sent_at = self.clock()
+                cancelled = self._stop_event.is_set()
+                if not cancelled:
+                    self._device = device
+                    self._last_reply = self.clock()
+            if cancelled:
+                device.close()
+                return
+            self._advance("CONNECT", "WHO")
             reply = bytearray()
             while not self._stop_event.is_set():
                 try:
@@ -400,9 +436,8 @@ class ChassisLink:
                         self._handle_line(reply.decode("utf-8", "replace").strip(), now)
                         reply.clear()
                 self._service(now)
-                if line:
-                    continue
-                time.sleep(0.005)
+                if not line:
+                    self._stop_event.wait(.001 if self._renew_stream else .005)
         except Exception as exc:          # noqa: BLE001 - 交给 UI 统一处理
             with self._lock:
                 self._error = str(exc)
@@ -457,7 +492,12 @@ class ChassisLink:
                 raise ChassisError(f"握手卡在 {phase}")
             return
         if now - last_reply > self.reply_timeout_s:
-            raise ChassisError("设备超过 2.5 s 无应答，已放弃控制")
+            # 失联前最后几条回包是判断「底盘重启」「链路掉线」还是「固件主动停车」
+            # 的关键证据，直接写进异常里，现场不必再复现一次。
+            with self._lock:
+                tail = " | ".join(tuple(self.events)[-3:])
+            raise ChassisError(f"设备超过 {self.reply_timeout_s:.1f} s 无应答，已放弃控制"
+                               + (f"（失联前最后回包：{tail}）" if tail else "（此前未收到任何回包）"))
         # 取出、校验时效和写出必须与 stop() 串行，防止覆盖新入队的 STOP。
         with self._lock:
             if self._stop_event.is_set():
@@ -466,13 +506,16 @@ class ChassisLink:
             if (self._stream_reply_by is not None and now >= self._stream_reply_by
                     and not self._stream_pipeline):
                 raise ChassisError("未在连续驱动租期内收到应答，已放弃控制")
-            if self._pending is None and self._stream_renewal is not None:
+            if self._stream_renewal is not None:
                 command, send_by, renew_at, stop_at = self._stream_renewal
-                if send_by - now >= STREAM_MIN_MS / 1000:
-                    if now >= renew_at:
-                        self._pending, self._send_by = command, send_by
-                elif now >= stop_at:
+                # Leave time for STOP to reach the board before the last lease expires.
+                # A renewal sent after this point could reach a stream already locked by the watchdog.
+                if now >= stop_at:
+                    self.stream_trace.append((now, "lease guard: STOP"))
                     self._queue_stop(now)
+                elif (self._pending is None and renew_at is not None and now >= renew_at
+                      and send_by - now >= STREAM_MIN_MS / 1000):
+                    self._pending, self._send_by = command, send_by
             pending = self._pending
             if pending is not None:
                 if pending.startswith(self._stream_prefix):
@@ -481,14 +524,19 @@ class ChassisLink:
                     self._pending = None
                     lease_ms = min(STREAM_MAX_MS, int(1000 * (self._send_by - now)))
                     if lease_ms >= STREAM_MIN_MS:
-                        self._write_line(self._device, f"{pending} {lease_ms}")
+                        wire_command = f"{pending} {lease_ms}"
+                        if self._renew_stream:
+                            self.stream_trace.append((now, f"TX {wire_command}"))
+                        self._write_line(self._device, wire_command)
                         self._running = True
                         self._stream_written = tuple(map(int, pending.split()[1:]))
                         self._stream_reply_by = now + lease_ms / 1000
                         if self._renew_stream:
-                            # Renew the exact target only within its original deadline.
-                            self._stream_renewal = (pending, self._send_by, now + STREAM_RENEW_INTERVAL_S,
-                                                    self._stream_reply_by - STREAM_SEND_MARGIN_S)
+                            # A lease already capped at the input deadline cannot be extended
+                            # with the same input. Wait for a new target or send STOP.
+                            renew_at = now + STREAM_RENEW_INTERVAL_S if lease_ms == STREAM_MAX_MS else None
+                            stop_at = self._stream_reply_by - STREAM_SEND_MARGIN_S
+                            self._stream_renewal = (pending, self._send_by, renew_at, stop_at)
                         self._last_heartbeat = now
                         return
                     if not self._running:
@@ -517,8 +565,10 @@ class ChassisLink:
                 elif pending in STOP_COMMANDS and (self.strict or self._supports_hold_release):
                     self._stop_sent_at = now
                     self._stop_command = pending
+                if self._renew_stream and pending in STOP_COMMANDS:
+                    self.stream_trace.append((now, f"TX {pending}"))
                 self._write_line(self._device, pending)
-                if not self._require_speed_stream:
+                if not (self._require_stream or self._require_manual):
                     self._last_heartbeat = now
                     return
                 # STOP and ENC_SNAPSHOT do not renew the firmware's owner
@@ -533,7 +583,7 @@ class ChassisLink:
             with self._lock:
                 self._running = False
         if now - last_beat >= self.heartbeat_s:
-            self._write("PING" if self._require_speed_stream else "STATUS")
+            self._write("PING" if self._require_stream or self._require_manual else "STATUS")
             with self._lock:
                 self._last_heartbeat = now
 
@@ -548,21 +598,48 @@ class ChassisLink:
         if not line:
             return
         self.events.append(line)
+        if self._renew_stream and (line == "STREAM_OK" or line.startswith(("STOPPED", "FAULT", "ERROR"))):
+            self.stream_trace.append((now, f"RX {line}"))
         with self._lock:
             self._last_reply = now
         phase = self._phase
         if line.startswith("UNIFIED_ROBOT"):
             if phase == "CONNECT":
                 self._advance("MODE", "MODE CHASSIS")
+        elif line.startswith("UNIFIED_BOOT"):
+            # 固件撤销控制权（断链、超时、断电重连）后会广播这条并切回 DRY_RUN，
+            # 控制权同时清空。主机如果不重新握手，之后发出的 PING 不再续期 owner
+            # 租约，固件 1.5 s 后再次 link_timeout，任务直接以“底盘链路失效”退出。
+            # 这里退回 CONNECT，重新走 MODE/CAPS/LAYOUT 握手。
+            with self._lock:
+                self._ready = False
+                self._pending = None
+                self._send_by = None
+                self._stream_renewal = None
+                self._stream_reply_by = None
+                self._stream_written = self._stream_confirmed = None
+                self._supports_stream = False
+                self._pwm_stream_limit = 40
+                self._holding = self._hold_awaiting_reply = False
+                self._manual_active = False
+                self._running = False
+                self._stop_sent_at = None
+                self._stop_command = None
+            if phase != "CONNECT":
+                self._advance("CONNECT", "WHO")
         elif line == "MODE_OK CHASSIS STOPPED":
             if phase == "MODE":
                 self._advance("CAPS", "CAPS")
         elif line == CHASSIS_CAPS:
             if phase == "CAPS":
+                if self._require_manual and not self._supports_manual:
+                    raise ChassisError("底盘固件缺少 CHASSIS_MANUAL，无法直接控制 PWM。")
                 if self._require_speed_stream and not self._supports_speed_stream:
                     raise ChassisError("请烧录支持 CHASSIS_SPEED_STREAM 的底盘固件")
                 if self._require_stream and not self._require_speed_stream and not self._supports_stream:
                     raise ChassisError("底盘固件不支持连续自主驱动，请更新到支持 CHASSIS_STREAM 的版本")
+                if self._require_full_pwm and self._pwm_stream_limit != 100:
+                    raise ChassisError("自主任务需要支持 100% 直接 PWM 连续输出的底盘固件")
                 self._advance("LAYOUT", f"LAYOUT {self.layout}")
         elif phase == "CAPS" and line == HOLD_CAPS:
             with self._lock:
@@ -576,6 +653,9 @@ class ChassisLink:
         elif phase == "CAPS" and line == STREAM_CAPS:
             with self._lock:
                 self._supports_stream = True
+        elif phase == "CAPS" and line == FULL_PWM_STREAM_CAPS:
+            with self._lock:
+                self._pwm_stream_limit = 100
         elif phase == "CAPS" and line == SPEED_STREAM_CAPS:
             with self._lock:
                 self._supports_speed_stream = True

@@ -55,16 +55,13 @@ class KeyboardLaunchTest(unittest.TestCase):
         self.assertEqual(args[-2:], ["--rotate", "90"])
         self.assertIn(str(daily_tools.SCRCPY), args)
 
-    def test_keyboard_mode_selection_reaches_the_script(self):
-        for choice in ("", "2", "0"):
-            with (self.subTest(choice=choice), patch("builtins.input", return_value=choice),
-                  patch.object(daily_tools.subprocess, "run") as run, redirect_stdout(io.StringIO())):
-                run.return_value.returncode = 0
-                self.assertEqual(daily_tools.launch("keyboard"), 130 if choice == "0" else 0)
-                if choice == "0":
-                    run.assert_not_called()
-                else:
-                    self.assertEqual("--pwm" in run.call_args.args[0], choice == "2")
+    def test_menu_13_launches_the_keyboard_without_a_second_prompt(self):
+        with (patch("builtins.input") as prompt, patch.object(daily_tools.subprocess, "run") as run,
+              redirect_stdout(io.StringIO())):
+            run.return_value.returncode = 0
+            self.assertEqual(daily_tools.run_menu_action("13"), 0)
+        prompt.assert_not_called()
+        run.assert_called_once_with(daily_tools.command("keyboard"), cwd=daily_tools.ROOT)
 
 
 class CameraChannelTest(unittest.TestCase):

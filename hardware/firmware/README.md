@@ -2,7 +2,7 @@
 
 本车工作副本基于队友 2026-11-02 的 WHEEL_SPEED_V1，开发目录为 [motor-bringup/](WHEEL_SPEED_V1/motor-bringup/README.md)，相对依赖为 `WHEEL_SPEED_V1/esp32-pc-link/lib/link_core/`。
 
-`vendor/PushRobot-Source-20261102-WHEEL_SPEED_V1/` 保存原始源码，`archive/deliverables/` 保存原始 zip。`tools/核对固件版本.cmd` 比较工作副本与归档包。`hardware/workbench/` 为本地封存旧版。
+`vendor/PushRobot-Source-20261102-WHEEL_SPEED_V1/` 保存原始源码，`archive/deliverables/` 保存原始 zip，供对照与回溯。`hardware/workbench/` 为本地封存旧版。
 
 ## 本车引脚、极性与轮位
 
@@ -18,9 +18,9 @@
 
 ## 协议与运行
 
-- 菜单 10/11 使用 `CHASSIS_SPEED_STREAM`，四轮目标以编码器计数/秒表示，持续闭环。车体位姿到轮速的换算由菜单 11 保存。
-- 菜单 13 默认使用 `SPEED_STREAM`，也可选择 `MECANUM_MANUAL` 直接 PWM。
-- 速度流租期为 150 ms，直接 PWM 租期为 250 ms；超时停车。链路还维护心跳与独立失联处理。
+- 菜单 10 使用 `MECANUM_STREAM` 直接设置 PWM，固件回报 `CHASSIS_PWM_STREAM MAX_DUTY=100`。三轴绝对值之和最多 100，混控后每轮的占空比绝对值必须为 60–100%。
+- 菜单 13 使用 `MECANUM_MANUAL` 直接设置 PWM，单轴为 60–100%，全零目标用于停车。
+- 菜单 11 使用 `SPEED_STREAM` 做编码器运动标定。任务和标定的连续指令最多有效 150 ms，键盘指令有效 250 ms，到期停车。链路还维护心跳与失联停车。
 - `CAL` 的四轮标定存入 NVS，查询 `CAL?`、`SPEED_INFO` 可核对。编码器方向和目标/实测速差故障按固件保护处理。
 
 编译与烧录统一见 [tools/README.md](../../tools/README.md)，现场连接、标定和故障处理见 [操作手册](../../docs/手机接入与自主清扫手册.md)。最新烧录及静止回读记录见 [交接说明](../../交接说明.md)。

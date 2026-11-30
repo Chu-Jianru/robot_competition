@@ -52,7 +52,7 @@ def annotate(image: np.ndarray, tag_pts, tag_id, side_px, scale, blocks, tag_cen
         cv2.rectangle(canvas, (x, y), (x + w, y + h), (0, 255, 255), 2)
         cx, cy = block["center_px"]
         side_mm = math.sqrt(block["area_px"]) * scale
-        label = f"{index}:{side_mm:.1f}mm"
+        label = f"{index}:{side_mm:.1f}mm" if scale else f"{index}:{math.sqrt(block['area_px']):.1f}px"
         if tag_center is not None:
             dist = math.hypot(cx - tag_center[0], cy - tag_center[1]) * scale
             label += f" d={dist:.0f}"

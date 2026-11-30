@@ -65,6 +65,13 @@ class CaptionTest(unittest.TestCase):
         self.assertIn("ID 7: not found", text)
         self.assertIn("帧龄 50 ms", text)
 
+    def test_partial_frame_reports_both_missing_tag_and_available_detections(self):
+        scene = {"valid": False, "stamp": 100.0, "field_visible": True, "red_count": 3}
+        text = view_caption(scene, "ID 7: no_marker", 100.05, .35)
+        self.assertIn("未识别到车顶 Tag", text)
+        self.assertIn("已识别场地", text)
+        self.assertIn("红块 3 个", text)
+
     def test_no_scene_yet(self):
         self.assertEqual(view_caption(None, None, 100.0, .35), "正在等待手机画面…")
 
@@ -78,7 +85,7 @@ class OpenTest(unittest.TestCase):
         return SimpleNamespace(
             MAX_AGE=.35,
             build_parser=lambda: SimpleNamespace(parse_args=lambda _argv: options()),
-            load_calibration=Mock(return_value="calib"),
+            optional_calibration=Mock(return_value="calib"),
             task_vision=Mock(return_value=vision))
 
     def vision(self, error=None):
@@ -100,7 +107,7 @@ class OpenTest(unittest.TestCase):
         self.assertEqual(options.detector, "hsv")
         self.assertEqual(options.scrcpy_dir, Path("default-scrcpy"))
         self.assertEqual(options.calibration, Path("default-calib.json"))
-        self.assertEqual(fake.load_calibration.call_args.args[0], Path("default-calib.json"))
+        self.assertEqual(fake.optional_calibration.call_args.args[0], Path("default-calib.json"))
 
     def test_obstacles_follow_the_shared_switch_or_an_override(self):
         for enabled in (True, False):
@@ -143,7 +150,7 @@ class WindowTest(unittest.TestCase):
         self.marked = np.zeros((960, 960, 3), np.uint8)
         self.scene = scene_of(blocks=[(0.1, -0.1, .01, .01, True)])
         self.vision = SimpleNamespace(
-            latest=(self.scene, self.marked, "vision ready"), error=None,
+            display_latest=(self.scene, self.marked, "vision ready"), error=None,
             camera=SimpleNamespace(error=None, close=Mock()),
             stop=Mock(), thread=SimpleNamespace(is_alive=lambda: False, join=Mock()))
 
@@ -179,7 +186,7 @@ class WindowTest(unittest.TestCase):
 
     def test_no_frame_yet_is_explained_inside_the_window(self):
         tk, canvas = self.fake_window()
-        self.vision.latest = None
+        self.vision.display_latest = None
         root = Mock()
         view = RemoteView(self.vision, stale_s=.35)
         with patch.dict(sys.modules, {"tkinter": tk}):
@@ -220,6 +227,19 @@ class WindowTest(unittest.TestCase):
         self.vision.stop.set.assert_called_once_with()
         self.vision.camera.close.assert_called_once_with()
         self.assertEqual(root.after.call_count, 0)
+
+    def test_temporary_camera_error_waits_and_displays_later_frames(self):
+        self.vision.camera.error = "USB disconnected"
+        tk, _ = self.fake_window()
+        root = Mock()
+        view = RemoteView(self.vision, stale_s=.35)
+        with patch.dict(sys.modules, {"tkinter": tk}):
+            view.attach(root)
+        self.assertIn("等待重连", view.caption.set.call_args.args[0])
+        self.vision.camera.close.assert_not_called()
+        self.vision.camera.error = None
+        view.refresh()
+        self.assertIn("己方蓝区", view.caption.set.call_args.args[0])
 
     def test_display_failure_stops_detection_but_keeps_the_control_window(self):
         tk, canvas = self.fake_window()
