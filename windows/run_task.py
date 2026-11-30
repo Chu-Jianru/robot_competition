@@ -890,7 +890,7 @@ def run(args, calib, drive):
                         label = "waiting for newer frames"
                     elif not can_start(scene):
                         label = "place robot inside the surveyed field"
-                    elif stable < 3:
+                    elif stable < STABLE_FRAMES:
                         label = f"waiting for stable ID {TAG_ID}"
                     else:
                         label = "waiting for Bluetooth"
@@ -988,8 +988,8 @@ def run(args, calib, drive):
                         waiting_on.append("新帧剩余有效时间不足，等待新画面。")
                     elif not can_start(scene):
                         waiting_on.append("车顶 Tag 超出可发车范围，请核对车的位置。")
-                    elif stable < 3:
-                        waiting_on.append(f"等待连续三帧稳定的 ID {TAG_ID} 位姿。")
+                    elif stable < STABLE_FRAMES:
+                        waiting_on.append(f"等待连续 {STABLE_FRAMES} 帧稳定的 ID {TAG_ID} 位姿。")
                     elif link and link.busy:
                         waiting_on.append("底盘尚未完成停车确认或冷却。")
                 if not waiting_on:

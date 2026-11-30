@@ -726,9 +726,33 @@ class TaskSceneTest(unittest.TestCase):
         self.assertTrue(any("90 秒到时" in message and "累计停驶" in message
                             and "%" in message for message in messages))
 
+    def test_ninety_seconds_fires_even_while_paused_with_no_recovery(self):
+        """暂停态下 90 秒到点也必须收尾，不能因为 paused 分支提前 return 而漏掉。"""
+        policy = Mock(valid=True, phase="wall_push", reason="", route=None, short_motion=False,
+                      stage="wall")
+        policy.step.return_value = (67, 3, -4)
+        with patch("run_task.print") as report:
+            link = self.run_with_pwm_target(short=False, policy=policy, run_for=95.0,
+                                            blind_from=89.5)
+        messages = [event.args[0] for event in report.call_args_list]
+        self.assertTrue(any("任务已暂停" in message for message in messages))
+        self.assertTrue(any("90 秒到时" in message for message in messages))
+        link.stop.assert_called()
+
+    def test_manual_resume_also_counts_pause_time(self):
+        """人工按空格恢复同样要计入累计暂停时长。"""
+        policy = Mock(valid=True, phase="wall_push", reason="", route=None, short_motion=False,
+                      stage="wall")
+        policy.step.return_value = (67, 3, -4)
+        with patch("run_task.print") as report:
+            self.run_with_pwm_target(short=False, transient_loss=True, policy=policy)
+        messages = [event.args[0] for event in report.call_args_list]
+        self.assertTrue(any("手动恢复" in message and "累计暂停" in message
+                            for message in messages))
+
     def run_with_pwm_target(self, *, short, transient_loss=False, policy=None,
                             auto_resume=False, flapping=False, links=None, link_drop_at=None,
-                            diagnostics=None, run_for=None, link_override=None):
+                            diagnostics=None, run_for=None, link_override=None, blind_from=None):
         clock = Mock(return_value=1.0)
         frame = np.zeros((32, 32, 3), np.uint8)
         scene = dict(valid=True, robot=(0., -.2, 0.), stamp=clock.return_value,
@@ -780,6 +804,12 @@ class TaskSceneTest(unittest.TestCase):
                 dropped.dropped = True
                 dropped.error = "设备超过 2.5 s 无应答，已放弃控制"
                 dropped.ready = False
+            if blind_from is not None and clock.return_value >= blind_from:
+                # 画面从此刻起永久失效：车停在暂停态直到 90 秒。
+                vision.display_latest = ({**scene, "stamp": clock.return_value, "valid": False,
+                                          "robot": None, "red_count": 2}, frame,
+                                         f"ID {TAG_ID}: no_marker")
+                return next(keys)
             if transient_loss and 1.11 < clock.return_value < 1.14:
                 vision.display_latest = ({**scene, "stamp": clock.return_value, "valid": False,
                                           "robot": None, "red_count": 2}, frame, f"ID {TAG_ID}: no_marker")
