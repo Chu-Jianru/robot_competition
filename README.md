@@ -2,7 +2,7 @@
 
 Windows 实机链路为手机俯视取图 → USB/scrcpy → Python/OpenCV/ONNX → 蓝牙 SPP → ESP32 麦轮底盘。场地 1.2 m × 1.2 m，蓝黄各半，红块共 20 个，90 秒内己方剩余红块更少者胜。
 
-![实车](docs/PRE_3/素材/实车图.jpg)
+<img src="docs/PRE_4/素材/asset-01-frame-45.jpg" alt="装有新车架和车顶 ArUco 标记的清扫机器人" width="480">
 
 双击 [日常工具.cmd](tools/日常工具.cmd) 打开菜单。手机接入、标定、遥控和清扫步骤见 [操作手册](docs/手机接入与自主清扫手册.md)。当前进度和待验收项见 [交接说明](交接说明.md)，开发约定见 [AGENTS.md](AGENTS.md)。
 
