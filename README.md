@@ -14,6 +14,7 @@ Windows 实机链路为手机俯视取图 → USB/scrcpy → Python/OpenCV/ONNX 
 - [硬件与固件](hardware/README.md) 说明本车接线、固件与调试面板。
 - [红块训练](training/README.md) 说明采集、标注、训练和模型评估。
 - [文档索引](docs/README.md) 收录设计、汇报和媒体。
+- [第五次汇报终稿](docs/PRE_5/Group01-5.pptx) 第 7 页展示实车推块过分界线，完整演示见[素材说明](docs/PRE_5/README.md)。
 
 ## 目录
 
