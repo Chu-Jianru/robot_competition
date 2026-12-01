@@ -1,8 +1,18 @@
 #pragma once
 #include "Arduino.h"
-enum esp_spp_cb_event_t { ESP_SPP_SRV_OPEN_EVT, ESP_SPP_CLOSE_EVT };
+enum esp_spp_cb_event_t { ESP_SPP_SRV_OPEN_EVT, ESP_SPP_CLOSE_EVT, ESP_SPP_WRITE_EVT };
 constexpr int ESP_SPP_SUCCESS = 0;
-struct esp_spp_cb_param_t { struct { int status = ESP_SPP_SUCCESS; } srv_open; };
+constexpr int ESP_OK = 0;
+struct esp_spp_cb_param_t {
+  struct { int status = ESP_SPP_SUCCESS; uint32_t handle = 1; } srv_open, write;
+};
+inline uint32_t disconnectHandle = 0;
+inline int disconnectRequests = 0;
+inline int esp_spp_disconnect(uint32_t handle) {
+  disconnectHandle = handle;
+  ++disconnectRequests;
+  return ESP_OK;
+}
 struct BluetoothSerial : FakeSerial {
   bool connected = false;
   std::string name;

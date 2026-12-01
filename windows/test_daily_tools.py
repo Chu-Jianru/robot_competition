@@ -128,5 +128,28 @@ class CameraChannelTest(unittest.TestCase):
         self.assertTrue(available)
 
 
+class BluetoothProbeLaunchTest(unittest.TestCase):
+    def test_menu_15_runs_the_probe_without_touching_the_camera(self):
+        args = daily_tools.command("bluetooth-probe")
+        self.assertTrue(args[-1].endswith("probe_bluetooth.py"))
+        self.assertNotIn("--camera", args)
+        self.assertNotIn("--scrcpy-dir", args)
+
+    def test_menu_15_launches_without_a_second_prompt(self):
+        with (patch("builtins.input") as prompt, patch.object(daily_tools.subprocess, "run") as run,
+              redirect_stdout(io.StringIO())):
+            run.return_value.returncode = 0
+            self.assertEqual(daily_tools.run_menu_action("15"), 0)
+        prompt.assert_not_called()
+        run.assert_called_once_with(daily_tools.command("bluetooth-probe"), cwd=daily_tools.ROOT)
+
+    def test_menu_lists_the_probe(self):
+        with patch.object(daily_tools, "obstacles_enabled", return_value=True):
+            out = io.StringIO()
+            with redirect_stdout(out):
+                daily_tools.show_menu()
+        self.assertIn("15  蓝牙握手静止探针（不驱动电机）", out.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()

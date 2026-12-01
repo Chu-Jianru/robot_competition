@@ -1,11 +1,11 @@
 # 第四次汇报实拍素材
 
-本目录记录 2026-11-17 第四次汇报使用的实拍照片和录像。交付文件见[第四次汇报目录](../../PRE_4/)。
+本目录记录 2026-11-17 第四次汇报使用的实拍照片和录像。交付文件见 [Group01-4.pptx](../Group01-4.pptx)。
 
 | 正式 PPT 页码 | 素材 | 内容 |
 |---|---|---|
 | P01 | asset-01-frame-45.jpg | 新车架装车后的斜视照片 |
-| P03 | ../车身框架.png、asset-02-frame-front.jpg | 上次汇报的 CAD 方案与本次装车照片 |
+| P03 | [车身框架](../../PRE_3/素材/车身框架.png)、asset-02-frame-front.jpg | 上次汇报的 CAD 方案与本次装车照片 |
 | P03 | asset-03-wheel-guard.jpg、asset-04-tag-deck.jpg | 轮部护栏与顶部 ArUco 标记平台 |
 | P04 | asset-07-layout-top.jpg | 装车后的层板与接线特写 |
 | P05 | `windows/field_calib_preview.png`（本机生成） | 标定工具输出的实拍校正图与坐标网格 |

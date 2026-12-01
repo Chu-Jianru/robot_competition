@@ -12,19 +12,41 @@ constexpr const char* kBluetoothName = "PushRobot-ESP32";
 constexpr const char* kBluetoothPin = "271038";
 portMUX_TYPE bluetoothMux = portMUX_INITIALIZER_UNLOCKED;
 volatile uint32_t bluetoothEpoch = 0;
+volatile uint32_t bluetoothHandle = 0;
 volatile bool bluetoothConnected = false;
 volatile bool bluetoothTxFailed = false;
 bool bluetoothReady = false;
+constexpr unsigned kBluetoothWriteFailureLimit = 3;
+struct BluetoothTxStats {
+  uint32_t writeErrors;
+  uint32_t queueFailures;
+  unsigned consecutiveWriteErrors;
+  int lastWriteError;
+} bluetoothTxStats{};
 
-struct BluetoothState { uint32_t epoch; bool connected; bool txFailed; };
+struct BluetoothState { uint32_t epoch; uint32_t handle; bool connected; bool txFailed; };
 BluetoothState bluetoothState() {
   portENTER_CRITICAL(&bluetoothMux);
-  BluetoothState state{bluetoothEpoch, bluetoothConnected, bluetoothTxFailed};
+  BluetoothState state{bluetoothEpoch, bluetoothHandle, bluetoothConnected, bluetoothTxFailed};
   portEXIT_CRITICAL(&bluetoothMux);
   return state;
 }
 
 void bluetoothEvent(esp_spp_cb_event_t event, esp_spp_cb_param_t* param) {
+  if (event == ESP_SPP_WRITE_EVT) {
+    portENTER_CRITICAL(&bluetoothMux);
+    if (bluetoothConnected && param->write.handle == bluetoothHandle) {
+      if (param->write.status == ESP_SPP_SUCCESS) {
+        bluetoothTxStats.consecutiveWriteErrors = 0;
+      } else {
+        ++bluetoothTxStats.writeErrors;
+        bluetoothTxStats.lastWriteError = param->write.status;
+        if (++bluetoothTxStats.consecutiveWriteErrors >= kBluetoothWriteFailureLimit) bluetoothTxFailed = true;
+      }
+    }
+    portEXIT_CRITICAL(&bluetoothMux);
+    return;
+  }
   // A rejected second client must not revoke the actual controlling client.
   const bool open = event == ESP_SPP_SRV_OPEN_EVT && param->srv_open.status == ESP_SPP_SUCCESS;
   const bool close = event == ESP_SPP_CLOSE_EVT && !SerialBT.hasClient();
@@ -32,8 +54,10 @@ void bluetoothEvent(esp_spp_cb_event_t event, esp_spp_cb_param_t* param) {
   portENTER_CRITICAL(&bluetoothMux);
   if (open && bluetoothConnected) { portEXIT_CRITICAL(&bluetoothMux); return; }
   ++bluetoothEpoch;
+  bluetoothHandle = open ? param->srv_open.handle : 0;
   bluetoothConnected = open;
   bluetoothTxFailed = false;
+  bluetoothTxStats.consecutiveWriteErrors = 0;
   portEXIT_CRITICAL(&bluetoothMux);
 }
 
@@ -44,18 +68,25 @@ void bluetoothEvent(esp_spp_cb_event_t event, esp_spp_cb_param_t* param) {
 struct BluetoothPacket { uint32_t epoch; char text[384]; };
 QueueHandle_t bluetoothTxQueue = nullptr;
 
+void failBluetoothQueue(uint32_t epoch) {
+  portENTER_CRITICAL(&bluetoothMux);
+  if (epoch == bluetoothEpoch) {
+    ++bluetoothTxStats.queueFailures;
+    bluetoothTxFailed = true;
+  }
+  portEXIT_CRITICAL(&bluetoothMux);
+}
+
 void bluetoothWriter(void*) {
   BluetoothPacket packet;
   for (;;) {
     if (xQueueReceive(bluetoothTxQueue, &packet, portMAX_DELAY) != pdTRUE) continue;
     const BluetoothState state = bluetoothState();
-    if (!state.connected || packet.epoch != state.epoch) continue;
+    if (!state.connected || state.txFailed || packet.epoch != state.epoch) continue;
     // BluetoothSerial::write can block on its internal queue. Keep it off the
     // motor loop so a stalled receiver cannot delay the motor stop deadline.
     if (SerialBT.write(reinterpret_cast<const uint8_t*>(packet.text), strlen(packet.text)) == 0) {
-      portENTER_CRITICAL(&bluetoothMux);
-      if (packet.epoch == bluetoothEpoch) bluetoothTxFailed = true;
-      portEXIT_CRITICAL(&bluetoothMux);
+      failBluetoothQueue(packet.epoch);
     }
   }
 }
@@ -69,9 +100,7 @@ void bluetoothSend(const char* text) {
   packet.epoch = state.epoch;
   snprintf(packet.text, sizeof(packet.text), "%s", text);
   if (xQueueSend(bluetoothTxQueue, &packet, 0) != pdTRUE) {
-    portENTER_CRITICAL(&bluetoothMux);
-    bluetoothTxFailed = true;
-    portEXIT_CRITICAL(&bluetoothMux);
+    failBluetoothQueue(state.epoch);
   }
 #else
   SerialBT.printf("%s", text);

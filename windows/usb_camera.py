@@ -85,9 +85,13 @@ class UsbCamera:
             raise RuntimeError((result.stderr or result.stdout).strip())
         return result.stdout.strip()
 
+    def lock_path(self):
+        """单实例锁的位置。测试会覆盖它，避免受本机是否开着取图窗口影响。"""
+        return Path(__file__).resolve().parents[1] / "log" / ".usb_camera.lock"
+
     def start(self):
         # Hold the lock through startup and shutdown so two project windows cannot race ADB.
-        lock_path = Path(__file__).resolve().parents[1] / "log" / ".usb_camera.lock"
+        lock_path = self.lock_path()
         lock_path.parent.mkdir(parents=True, exist_ok=True)
         lease = lock_path.open("a+b")
         try:

@@ -238,7 +238,11 @@ def control_window(link: ChassisLink, *, camera_args=None, reconnect=None) -> No
                 retries = 0
                 retry_at = None
                 elapsed = time.monotonic() - connecting_at
-                print(f"{link.port} 已就绪（{elapsed:.1f} 秒），"
+                # 握手走的是「完整 CAPS」还是「缓存跳过 CAPS」，现场必须能分辨：
+                # 前者说明缓存没生效，蓝牙一旦不稳就还会卡在同一条大回包上。
+                via = ("跳过 CAPS 大回包（用缓存）" if link.caps_from_cache
+                       else "完整 CAPS 查询")
+                print(f"{link.port} 已就绪（{elapsed:.1f} 秒，握手：{via}），"
                       f"初始占空比 {INITIAL_PERCENT}%，范围 {MIN_WHEEL_PWM}–{MAX_PERCENT}%。", flush=True)
             if active_key is not None and not (link.manual_active or manual_start_pending):
                 stop_motion()

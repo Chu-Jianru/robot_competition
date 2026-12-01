@@ -101,12 +101,18 @@ class CameraChecks(unittest.TestCase):
                 return "31"
             raise OSError("stop before uploading the server")
 
-        with (patch.object(Path, "is_file", return_value=True),
-              patch("usb_camera.subprocess.run",
-                    return_value=CompletedProcess([], 0, "scrcpy 5.0.1", "")),
-              patch.object(camera, "run_adb", side_effect=adb),
-              self.assertRaisesRegex(OSError, "stop before uploading")):
-            camera.start()
+        # 用临时锁文件：真机上菜单 10 正在跑时 `log/.usb_camera.lock` 被占用，
+        # 这个用例会误报「手机相机已由另一个项目窗口使用」。单元测试不该依赖
+        # 外部进程有没有开着取图窗口。
+        with tempfile.TemporaryDirectory() as folder:
+            lock = Path(folder) / ".usb_camera.lock"
+            with (patch.object(Path, "is_file", return_value=True),
+                  patch("usb_camera.subprocess.run",
+                        return_value=CompletedProcess([], 0, "scrcpy 5.0.1", "")),
+                  patch.object(type(camera), "lock_path", return_value=lock),
+                  patch.object(camera, "run_adb", side_effect=adb),
+                  self.assertRaisesRegex(OSError, "stop before uploading")):
+                camera.start()
 
     def test_fragmented_h264_and_latest_frame(self):
         slot = LatestFrame()

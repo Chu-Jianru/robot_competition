@@ -32,6 +32,7 @@ training/*.zip
 # 现场标定与运行时生成物
 # ============================================================
 windows/field_calib.json
+windows/chassis_caps.json
 /windows/field_calib_preview.png
 windows/task_drive.json
 /windows/captures_hi/

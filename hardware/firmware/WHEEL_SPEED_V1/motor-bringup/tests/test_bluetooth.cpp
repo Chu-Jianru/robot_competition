@@ -106,9 +106,31 @@ int main() {
   assert(controlOwner == ControlPort::None);
   connectBt(13000);
   bt("MODE MOTOR_A_TEST\nJOG B 50 5000\n", 13001); assert(running);
-  bluetoothTxFailed = true;
+  esp_spp_cb_param_t writeFailure;
+  writeFailure.write.status = 1;
+  writeFailure.write.handle = bluetoothHandle + 1;
+  bluetoothEvent(ESP_SPP_WRITE_EVT, &writeFailure);
+  fakeNow = 13001; loop();
+  assert(running && disconnectRequests == 0);  // Failure belongs to a different client.
+  writeFailure.write.handle = bluetoothHandle;
+  bluetoothEvent(ESP_SPP_WRITE_EVT, &writeFailure);
+  fakeNow = 13002; loop();
+  assert(running && disconnectRequests == 0);  // A single failed write does not close SPP.
+  writeFailure.write.status = ESP_SPP_SUCCESS;
+  bluetoothEvent(ESP_SPP_WRITE_EVT, &writeFailure);
+  writeFailure.write.status = 1;
+  for (unsigned i = 1; i < kBluetoothWriteFailureLimit; ++i)
+    bluetoothEvent(ESP_SPP_WRITE_EVT, &writeFailure);
+  usb("LINK?\n", 13002);
+  assert(running && disconnectRequests == 0);
+  assert(Serial.output.find("LINK OWNER=BT") != std::string::npos);
+  assert(Serial.output.find("WRITE_ERRORS=3 LAST_WRITE_ERROR=1 QUEUE_FAILURES=0") != std::string::npos);
+  bluetoothEvent(ESP_SPP_WRITE_EVT, &writeFailure);
   fakeNow = 13002; loop(); stopped();
   assert(controlOwner == ControlPort::None && runtimeMode == RuntimeMode::DryRun);
+  assert(disconnectRequests == 1 && disconnectHandle == bluetoothHandle);
+  fakeNow = 13502; loop();
+  assert(disconnectRequests == 1);  // Wait for the close callback, even after ownership is gone.
   // New session clears a blocked writer condition and requires MODE again.
   SerialBT.connection(false); connectBt(UINT32_MAX-49);
   bt("MODE CHASSIS\nLAYOUT CBAD 1 1 1 1\n", UINT32_MAX-49);
@@ -138,10 +160,16 @@ int main() {
   assert(running && streamMotion && controlOwner == ControlPort::Bluetooth);
   usb("STOP\n", 5002); stopped();
   bt("MECANUM_STREAM 68 4 4 150\n", 5003); stopped();
+  assert(SerialBT.output.find("ERROR stream unavailable;") != std::string::npos);
   bt("MODE CHASSIS\nLAYOUT CBAD 1 1 1 1\nMECANUM_STREAM 68 4 4 150\n", 5004);
   assert(running && streamMotion);
+  SerialBT.output.clear();
+  bt("MECANUM_STREAM 68 4 4 150\n", 5154); stopped();
+  assert(SerialBT.output.find("STOPPED stream_timeout") != std::string::npos);
+  assert(SerialBT.output.find("ENC ") == std::string::npos);  // Avoid bursts after stream timeout.
+  assert(SerialBT.output.find("ERROR stream watchdog locked;") != std::string::npos);
   SerialBT.connection(false);
-  fakeNow = 5005; loop(); stopped();
+  fakeNow = 5155; loop(); stopped();
   assert(!streamMotion && controlOwner == ControlPort::None);
   std::cout << "PASS: Bluetooth/USB protocol routing, independent parsers, control ownership, "
                "other-port STOP, heartbeat isolation, timeout/wrap, stale RX disposal, "

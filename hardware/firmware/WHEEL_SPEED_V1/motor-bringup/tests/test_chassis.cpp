@@ -196,7 +196,7 @@ int main() {
   command("PING", 37431); expectWheels(streamReverse);
   // A target arriving at the lease deadline must not re-energize the driver.
   command("MECANUM_STREAM 68 4 4 150", 37432); stopped();
-  assert(streamLocked && Serial.output.find("STOPPED stream_timeout") != std::string::npos);
+  assert(streamLock == StreamLock::Watchdog && Serial.output.find("STOPPED stream_timeout") != std::string::npos);
   command("STOP", 37433); stopped();
   command("MECANUM_STREAM 68 4 4 150", 37434); stopped();
   command("MODE CHASSIS", 37435);
@@ -226,7 +226,7 @@ int main() {
   command("MECANUM_STREAM 60 0 0 150", 37461);
   assert(closedLoopActive && goalTarget[0] == 800);  // No mode swap while driving.
   command("SPEED_STREAM 650 200 50 80", 37540); stopped();
-  assert(streamLocked && !closedLoopActive);
+  assert(streamLock == StreamLock::Watchdog && !closedLoopActive);
   command("ENC_SNAPSHOT", 37541);
   assert(Serial.output.find("ENC_SNAPSHOT ") != std::string::npos);
   command("CAPS", 37542);

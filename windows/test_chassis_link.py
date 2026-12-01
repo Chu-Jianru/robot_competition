@@ -5,16 +5,23 @@
 """
 from __future__ import annotations
 
+import json
 import math
 import sys
 import time
 import unittest
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from threading import Event
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from chassis_link import (CHASSIS_CAPS, FULL_PWM_STREAM_CAPS, HOLD_CAPS, HOLD_RELEASE_CAPS, MANUAL_CAPS,
-                          SPEED_STREAM_CAPS, STREAM_CAPS, ChassisError, ChassisLink)  # noqa: E402
+from chassis_link import (CAPS_CACHE_TTL_S, CHASSIS_CAPS, FULL_PWM_STREAM_CAPS, HOLD_CAPS,
+                          HOLD_RELEASE_CAPS, MANUAL_CAPS, MODE_RETRY_S,
+                          REARM_TIMEOUT_S, SPEED_STREAM_CAPS, STREAM_CAPS, STREAM_RENEW_INTERVAL_S,
+                          WATCHDOG_STOP_LIMIT, WATCHDOG_WINDOW_S, ChassisError, ChassisLink,
+                          bluetooth_ports)  # noqa: E402
 
 
 class FakeFirmware:
@@ -39,7 +46,7 @@ class FakeFirmware:
         return len(data)
 
     def readline(self):
-        now = time.monotonic()
+        now = time.time()
         if self.running and now >= self.running_until:
             self.running = False
             self._emit("STOPPED timer")
@@ -85,17 +92,17 @@ class FakeFirmware:
             ms = int(ms)
             if self.running:
                 self._emit("ERROR busy; STOP before next chassis motion")
-            elif time.monotonic() < self.stop_until:
+            elif time.time() < self.stop_until:
                 self._emit("ERROR wait 1 second after stop")
             elif self.layout is None:
                 self._emit("ERROR confirm X roller layout and LAYOUT first")
             else:
                 self.running = True
-                self.running_until = time.monotonic() + ms / 1000.0
+                self.running_until = time.time() + ms / 1000.0
                 self._emit(f"CHASSIS_RUN A={fwd} B={fwd} C={fwd} D={fwd} duration={ms}")
         elif line == "STOP":
             self.running = False
-            self.stop_until = time.monotonic()
+            self.stop_until = time.time()
             self._emit("STOPPED command")
             self._emit("ENC A ticks=0 invalid=0 A=0 B=0")
         elif line.startswith("ENC"):
@@ -180,11 +187,109 @@ class StreamTest(unittest.TestCase):
         self.assertEqual(self.peer.sent[-1], "STOP")
         self.assertGreater(1. + lease_ms / 1000 - self.now, .03)
 
-    def test_firmware_watchdog_stop_still_aborts(self):
+    def test_a_single_firmware_watchdog_stop_rearms_without_reopening_the_port(self):
+        """固件看门狗停车只是把电机停了，串口还活着：重握手即可，别关端口重连。
+
+        2026-12-01 03:49 那局 9 次暂停、后面 200 多秒打不开端口，起点就是这里。
+        固件在 `serviceDeadline` 里置 `streamLocked`，之后所有 MECANUM_STREAM
+        都会被拒绝；解锁只有「重发 MODE CHASSIS」一条路。
+        """
         self.link._stream_pipeline = self.link._renew_stream = True
-        with self.assertRaisesRegex(ChassisError, "STOPPED stream_timeout"):
-            self.link._handle_line("STOPPED stream_timeout", self.now)
-        self.assertEqual(self.link.stream_trace[-1], (self.now, "RX STOPPED stream_timeout"))
+        self.assertTrue(self.link.stream(20, 2, -4, valid_until=1.30))
+        self.link._service(self.now)
+        self.link._handle_line("STREAM_OK", self.now)
+        self.link._handle_line("STOPPED stream_timeout", self.now)
+        self.assertIsNone(self.link.error)          # 不当作链路故障
+        # 关键：ready 必须保持 True。主循环看到 not ready 就暂停任务并停车，
+        # 看门狗又频繁触发 → 「暂停 → 重握手 → 暂停」无限循环 = 整局卡死。
+        self.assertTrue(self.link.ready)
+        self.assertTrue(self.link.rearming)
+        self.assertEqual(self.link._phase, "MODE")
+        self.assertEqual(self.peer.sent[-1], "MODE CHASSIS")   # 只重握手，没关端口
+        self.assertIn("rearm 1: STOPPED stream_timeout", self.link.events)
+        self.link._handle_line("ERROR stream unavailable; check mode, layout and stopped state", self.now)
+        self.assertIsNone(self.link.error)
+        # 握手走完就能继续下发。
+        self.link._handle_line("MODE_OK CHASSIS STOPPED", self.now)
+        self.link._handle_line(CHASSIS_CAPS, self.now)
+        self.link._handle_line("LAYOUT CONFIGURED=1 ORDER=ADBC SIGNS=1,1,1,1 TYPE=X", self.now)
+        self.link._handle_line("STOPPED ALL", self.now)
+        self.assertTrue(self.link.ready)
+        self.assertFalse(self.link.rearming)
+        self.now = 1.05
+        self.assertTrue(self.link.stream(20, 2, -4, valid_until=1.35))
+        self.link._service(self.now)
+        self.assertTrue(self.peer.sent[-1].startswith("MECANUM_STREAM 20 2 -4"))
+
+    def test_repeated_watchdog_stops_keep_rearming_instead_of_dying(self):
+        """看门狗频繁触发也不许把车停下：继续重握手，能动就继续动。
+
+        以前这里直接抛异常 → 关端口重连 → 车彻底停住。现在只记录，
+        由「重握手卡住」来判死（见 REARM_TIMEOUT_S）。
+        """
+        self.link._stream_pipeline = self.link._renew_stream = True
+        for tick in range(WATCHDOG_STOP_LIMIT + 2):
+            self.link._handle_line("STOPPED link_timeout", 1. + tick * .05)
+            # 每次重握手都完成，链路一直可用。
+            self.link._handle_line("MODE_OK CHASSIS STOPPED", 1. + tick * .05)
+            self.link._handle_line(CHASSIS_CAPS, 1. + tick * .05)
+            self.link._handle_line("LAYOUT CONFIGURED=1 ORDER=ADBC SIGNS=1,1,1,1 TYPE=X", 1. + tick * .05)
+            self.link._handle_line("STOPPED ALL", 1. + tick * .05)
+        self.assertIsNone(self.link.error)
+        self.assertTrue(self.link.ready)
+
+    def test_a_rearm_that_never_completes_still_aborts(self):
+        """重握手卡住超过 REARM_TIMEOUT_S 才判链路真的死了。"""
+        self.link._stream_pipeline = self.link._renew_stream = True
+        self.link._handle_line("STOPPED stream_timeout", 1.0)
+        with self.assertRaises(ChassisError):
+            self.link._service(1.0 + REARM_TIMEOUT_S + .1)
+
+    def test_reported_watchdog_lock_rearms_even_if_stop_message_was_lost(self):
+        self.link._handle_line("ERROR stream watchdog locked; select MODE CHASSIS", self.now)
+        self.assertTrue(self.link.rearming)
+        self.assertEqual(self.peer.sent[-1], "MODE CHASSIS")
+
+    def test_control_timeout_retries_mode_without_replaying_the_old_target(self):
+        self.link._stream_pipeline = self.link._renew_stream = True
+        self.assertTrue(self.link.stream(20, 2, -4, valid_until=self.now + .3))
+        self.link._handle_line("STOPPED link_timeout", self.now)
+        self.assertTrue(self.link.rearming)
+        self.assertEqual(self.peer.sent[-1], "MODE CHASSIS")
+        self.now += MODE_RETRY_S + .01
+        self.link._service(self.now)
+        self.assertEqual(self.peer.sent[-2:], ["MODE CHASSIS"] * 2)
+        self.link._handle_line("MODE_OK CHASSIS STOPPED", self.now)
+        self.link._handle_line(CHASSIS_CAPS, self.now)
+        self.link._handle_line("LAYOUT CONFIGURED=1 ORDER=ADBC SIGNS=1,1,1,1 TYPE=X", self.now)
+        self.link._handle_line("STOPPED ALL", self.now)
+        self.link._service(self.now)
+        self.assertFalse(self.link.rearming)
+        self.assertFalse(any(line.startswith("MECANUM_STREAM ") for line in self.peer.sent))
+
+    def test_motion_writes_do_not_postpone_the_owner_heartbeat(self):
+        self.link._stream_pipeline = self.link._renew_stream = True
+        pings_before = self.peer.sent.count("PING")
+        for tick in range(1, 13):
+            self.now = 1. + tick * .1
+            self.assertTrue(self.link.stream(20 + tick, 2, -4, valid_until=self.now + .3))
+            self.link._service(self.now)
+            self.link._handle_line("PONG CHASSIS", self.now)
+        self.assertEqual(sum(line.startswith("MECANUM_STREAM ") for line in self.peer.sent), 12)
+        self.assertGreater(self.peer.sent.count("PING"), pings_before)
+
+    def test_generic_stream_rejection_in_ready_remains_fatal(self):
+        with self.assertRaisesRegex(ChassisError, "ERROR stream unavailable"):
+            self.link._handle_line("ERROR stream unavailable; check mode, layout and stopped state", self.now)
+
+    def test_watchdog_history_ages_out(self):
+        """很久以前的那几次不该累加到今天头上。"""
+        self.link._stream_pipeline = self.link._renew_stream = True
+        for tick in range(WATCHDOG_STOP_LIMIT):
+            self.link._handle_line("STOPPED stream_timeout", 1. + tick * .05)
+        # 隔了远超窗口的时间再来一次：历史被清掉，不抛。
+        self.link._handle_line("STOPPED stream_timeout", 1. + WATCHDOG_WINDOW_S + 1.)
+        self.assertIsNone(self.link.error)
 
     def test_updates_replace_unsent_target_and_renew_without_a_stop(self):
         self.assertTrue(self.link.stream(20, 2, -4, valid_until=1.35))
@@ -225,13 +330,15 @@ class StreamTest(unittest.TestCase):
         self.link._stream_pipeline = self.link._renew_stream = True
         self.assertTrue(self.link.stream(20, 2, -4, valid_until=1.30))
         self.link._service(self.now)
-        self.now = 1.06
+        # 续期时刻由 STREAM_RENEW_INTERVAL_S 决定，不写死具体毫秒。
+        self.now = 1. + STREAM_RENEW_INTERVAL_S + .01
         self.link._service(self.now)
         self.assertEqual(self.peer.sent[-2:], ["MECANUM_STREAM 20 2 -4 150"] * 2)
         self.now = 1.12
         self.link._service(self.now)
         lease_ms = int(self.peer.sent[-1].split()[-1])
-        self.assertIn(lease_ms, (139, 140))
+        self.assertLessEqual(lease_ms, 150)
+        self.assertGreaterEqual(lease_ms, 60)
         self.now = 1.23
         self.link._service(self.now)
         self.assertEqual(self.peer.sent[-1], "STOP")
@@ -321,8 +428,8 @@ class StreamTest(unittest.TestCase):
 
 
 def wait_until(predicate, timeout=3.0, interval=0.01):
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
         if predicate():
             return True
         time.sleep(interval)
@@ -343,7 +450,7 @@ class ChassisLinkTest(unittest.TestCase):
         link.start()
         try:
             self.assertTrue(link.wait_ready(3.0))
-            self.assertEqual(fake.sent[:5], ["WHO", "MODE CHASSIS", "CAPS",
+            self.assertEqual(fake.sent[:5], ["WHO", "CAPS", "MODE CHASSIS",
                                              "LAYOUT ADBC 1 1 1 1", "STATUS"])
             self.assertIn("PING", fake.sent)
             self.assertTrue(link.ready)
@@ -362,7 +469,7 @@ class ChassisLinkTest(unittest.TestCase):
                 if line.startswith("MECANUM_HOLD "):
                     self._emit("HOLD_OK" if self.running else "CHASSIS_RUN duration=250")
                     self.running = True
-                    self.running_until = time.monotonic() + .25
+                    self.running_until = time.time() + .25
                     return
                 super()._handle(line)
 
@@ -629,7 +736,371 @@ class ChassisLinkTest(unittest.TestCase):
         self.assertFalse(link.ready)
 
 
+class StreamDedupTest(unittest.TestCase):
+    """目标不变时不重发：蓝牙 SPP 每次写都有毫秒级延迟，30 Hz 重复写会顶死回包。"""
+
+    def setUp(self):
+        self.now = 1.
+        self.peer = FakeFirmware()
+        self.link = ChassisLink("FAKE", clock=lambda: self.now, strict=True,
+                                require_full_pwm=True, stream_pipeline=True, renew_stream=True)
+        self.link._device = self.peer
+        self.link._phase = "CAPS"
+        self.link._handle_line(STREAM_CAPS, self.now)
+        self.link._handle_line(FULL_PWM_STREAM_CAPS, self.now)
+        self.link._handle_line(CHASSIS_CAPS, self.now)
+        self.link._handle_line("LAYOUT CONFIGURED=1 ORDER=ADBC SIGNS=1,1,1,1 TYPE=X", self.now)
+        self.link._handle_line("STOPPED ALL", self.now)
+
+    def tx(self):
+        return [line for line in self.peer.sent if line.startswith("MECANUM_STREAM")]
+
+    def test_identical_targets_are_not_resent_at_30_hz(self):
+        for tick in range(30):                     # 1 s、30 Hz
+            self.now = 1. + tick / 30.
+            self.assertTrue(self.link.stream(0, 0, 62, valid_until=self.now + .3))
+            self.link._service(self.now)
+            self.link._handle_line("STREAM_OK", self.now)
+        # 去重前是 30 条；现在只剩续期本身（约 1 s / 续期间隔）。
+        self.assertLessEqual(len(self.tx()), int(1. / STREAM_RENEW_INTERVAL_S) + 2)
+
+    def test_a_changed_target_is_sent_immediately(self):
+        self.link.stream(0, 0, 62, valid_until=1.3)
+        self.link._service(self.now)
+        self.link._handle_line("STREAM_OK", self.now)
+        first = len(self.tx())
+        self.now = 1.02
+        self.link.stream(65, 2, 0, valid_until=1.32)   # 换了目标
+        self.link._service(self.now)
+        self.link._handle_line("STREAM_OK", self.now)
+        self.assertEqual(len(self.tx()), first + 1)
+        self.assertTrue(self.tx()[-1].startswith("MECANUM_STREAM 65 2 0"))
+
+    def test_dedup_still_keeps_the_lease_alive(self):
+        self.link.stream(0, 0, 62, valid_until=1.30)
+        self.link._service(self.now)
+        self.link._handle_line("STREAM_OK", self.now)
+        for tick in range(1, 6):
+            self.now = 1. + tick * STREAM_RENEW_INTERVAL_S
+            self.assertTrue(self.link.stream(0, 0, 62, valid_until=self.now + .3))
+            self.link._service(self.now)
+            self.link._handle_line("STREAM_OK", self.now)
+        # 一直在续期，不该被租期守卫停车。
+        self.assertNotIn("STOP", self.peer.sent)
+
+
+    def test_short_leases_do_not_turn_every_frame_into_a_write(self):
+        """画面延迟大时租期只有 60–130 ms，不能因此每帧都写一条。
+
+        2026-12-01 07:18 那局：`frame_age_ms` 平均 165 ms、58.8% 的帧超过
+        150 ms，于是租期长期达不到 150 ms 上限。旧实现在这种情况下不排续期，
+        去重条件（要求续期链已排好）永远不成立，每条新画面都写一条新指令，
+        实测 17–22 Hz，最终把蓝牙回包顶死、590 s 彻底失联。
+        """
+        # 真实时序：11 Hz 画面、延迟 165 ms，目标全程不变。
+        writes = 0
+        for i in range(30):
+            self.now = 1.0 + i / 11.
+            before = len(self.tx())
+            self.assertTrue(self.link.stream(0, 0, 62, valid_until=self.now + .185))
+            self.link._service(self.now)
+            writes += len(self.tx()) - before
+            if self.link._stream_reply_by is not None and self.now >= self.link._stream_reply_by:
+                self.link._handle_line("STREAM_OK", self.now)
+        # 30 帧约 2.7 s：按 75 ms 续期节奏约 36 次上限，绝不该到 60+ 次。
+        # 旧行为是 30 条（每帧一条）且租期被反复撞短。
+        self.assertLessEqual(writes, 40)
+        self.assertNotIn("STOP", self.peer.sent)      # 全程不该被租期守卫停车
+
+    def test_repeated_holds_do_not_resend_stop_while_already_parked(self):
+        """已经停稳后，策略连续判 HOLD 不该反复发 STOP。
+
+        2026-12-01 09:10 那局：45 条 STOP、其中 34 条紧跟着一条 STREAM，
+        是「停一下、动一下」的抖动。蓝牙 SPP 每次往返都有毫秒级延迟，
+        这些多余的往返正是把链路压垮、最终断连的原因。
+        """
+        self.link.stream(0, 0, 62, valid_until=1.30)
+        self.link._service(self.now)
+        self.link._handle_line("STREAM_OK", self.now)
+        before = len([line for line in self.peer.sent if line == "STOP"])
+        # 策略连续 6 帧判 HOLD（中间没有新指令，车只动过一次）。
+        for tick in range(6):
+            self.now = 1.05 + tick * .15
+            self.link.stop(dedupe=True)
+            self.link._service(self.now)
+            if tick == 0:
+                self.link._handle_line("STOPPED command", self.now)
+        after = len([line for line in self.peer.sent if line == "STOP"])
+        self.assertEqual(after - before, 1, '停稳后又重复发了 STOP')
+
+    def test_a_one_shot_stop_is_never_deduped(self):
+        """键盘松键、暂停、收尾这些一次性停车必须真的发出去（dedupe 默认关闭）。"""
+        self.link.stream(0, 0, 62, valid_until=1.30)
+        self.link._service(self.now)
+        self.link._handle_line("STREAM_OK", self.now)
+        self.link.stop()
+        self.link._service(self.now)
+        self.link._handle_line("STOPPED command", self.now)
+        before = len([line for line in self.peer.sent if line == "STOP"])
+        # 已经停稳，但这次是不带去重的一次性停车：仍然必须发出。
+        self.link.stop()
+        self.link._service(self.now)
+        after = len([line for line in self.peer.sent if line == "STOP"])
+        self.assertEqual(after - before, 1, '一次性 STOP 被误去重了')
+
+    def test_a_new_target_rearms_the_stop(self):
+        """车真的又动起来之后，下一次 HOLD 必须照常发 STOP（安全不能省）。"""
+        stops = 0
+        for round_ in range(4):
+            self.now = 1.0 + round_ * .5
+            self.link.stream(0, 0, 62, valid_until=self.now + .3)
+            self.link._service(self.now)
+            self.link._handle_line("STREAM_OK", self.now)
+            self.now += .1
+            self.link.stop()
+            self.link._service(self.now)
+            self.link._handle_line("STOPPED command", self.now)
+            stops += 1
+        self.assertEqual(len([line for line in self.peer.sent if line == "STOP"]), stops)
+
+    def test_the_first_stop_after_connecting_is_never_suppressed(self):
+        """刚握手、还没停过的时候，第一次 STOP 必须发出去（确认底盘已停）。"""
+        self.link.stop()
+        self.link._service(self.now)
+        self.assertIn("STOP", self.peer.sent)
+
+    def test_a_short_lease_still_renews_and_keeps_stop_inside_the_lease(self):
+        """短租期也要排续期，但 stop_at 必须仍落在本次租期内。
+
+        2026-12-01 03:49 那局 9 次暂停全是「去重把 stop_at 一起往后推，守卫
+        落在真实租期之后，看门狗先超时」。这里固化的是**安全前提**：无论续期
+        怎么排，stop_at 都不许晚于本次租期。
+
+        2026-12-01 07:18 那局暴露了另一个方向的问题：旧实现只在租期刚好用满
+        150 ms 时才排续期，而画面延迟大时（实测 58.8% 的帧 frame_age > 150 ms）
+        租期长期只有 60–130 ms，于是续期链永远为空、去重永远不生效，写入密度
+        涨到 17–22 Hz，最终把蓝牙回包顶死。现在续期固定按
+        `STREAM_RENEW_INTERVAL_S` 的节奏排，与单次租期长短解耦。
+        """
+        self.link.stream(0, 0, 62, valid_until=1.10)      # send_by=1.06，租期 60 ms
+        self.link._service(1.0)
+        self.assertEqual(len(self.tx()), 1)
+        self.assertLessEqual(int(self.tx()[-1].split()[-1]), 60)
+        renewal = self.link._stream_renewal
+        self.assertIsNotNone(renewal[2])                  # 短租期同样排续期
+        # 安全前提：stop_at 落在本次真实租期之内，给 STOP 留出余量。
+        self.assertLess(renewal[3], 1.0 + .060 + 1e-9)
+        # 去重只延长「允许再发」的时刻，绝不推后 stop_at。
+        self.now = 1.02
+        self.assertTrue(self.link.stream(0, 0, 62, valid_until=1.12))
+        self.assertAlmostEqual(self.link._stream_renewal[3], renewal[3], places=6)
+
+    def test_the_guard_still_stops_inside_the_real_lease_after_dedup(self):
+        """去重只延长「允许续期的截止时刻」，不能把 STOP 推到租期之外。"""
+        txs = []
+        real_write = self.link._write_line
+
+        def record(device, command):
+            if command.startswith("MECANUM_STREAM "):
+                txs.append((self.now, int(command.split()[-1])))
+            real_write(device, command)
+
+        self.link._write_line = record
+        for tick in range(30):                            # 30 Hz 重复同一目标 1 s
+            self.now = 1. + tick / 30.
+            self.link.stream(0, 0, 62, valid_until=self.now + .3)
+            self.link._service(self.now)
+            self.link._handle_line("STREAM_OK", self.now)
+        stopped_at = None
+        for tick in range(1, 120):
+            self.now = 1.0 + 1.0 + tick / 60.
+            self.link._service(self.now)
+            if self.peer.sent[-1] == "STOP":
+                stopped_at = self.now
+                break
+        self.assertIsNotNone(stopped_at, "停止输入后没有自己停车")
+        last_at, lease = txs[-1]
+        # 关键不变量：STOP 必须早于最后一条指令的租期到期，否则固件看门狗先超时。
+        self.assertLess(stopped_at, last_at + lease / 1000)
+
+
+class ShortDriveCadenceTest(unittest.TestCase):
+    """菜单 10 的短驱动：视觉一帧约 110 ms，租约守卫不能每帧都抢在画面更新前停车。
+
+    2026-12-01 02:08 的实机日志里，SHORT_LEASE_S=80 ms 让每条 MECANUM_STREAM
+    在 30–40 ms 后就被 `lease guard: STOP` 拦下，车只得到几十毫秒的脉冲，
+    任务因此反复判定「路线进度停滞 / 预测净空不足」。
+    """
+
+    def setUp(self):
+        self.now = 1.
+        self.peer = FakeFirmware()
+        self.link = ChassisLink("FAKE", clock=lambda: self.now, strict=True,
+                                require_full_pwm=True, stream_pipeline=True, renew_stream=True)
+        self.link._device = self.peer
+        self.link._phase = "CAPS"
+        self.link._handle_line(STREAM_CAPS, self.now)
+        self.link._handle_line(FULL_PWM_STREAM_CAPS, self.now)
+        self.link._handle_line(CHASSIS_CAPS, self.now)
+        self.link._handle_line("LAYOUT CONFIGURED=1 ORDER=ADBC SIGNS=1,1,1,1 TYPE=X", self.now)
+        self.link._handle_line("STOPPED ALL", self.now)
+
+    def frame(self, at, duty=(65, 2, 0)):
+        """run_task 的短驱动：valid_until = after_plan + SHORT_LEASE_S + 40 ms。"""
+        self.now = at
+        self.assertTrue(self.link.stream(*duty, valid_until=at + .24))
+        self.link._service(self.now)
+        self.link._handle_line("STREAM_OK", self.now)
+
+    def test_frames_every_110_ms_never_trigger_the_lease_guard(self):
+        self.frame(1.00)
+        for at in (1.055, 1.11, 1.165, 1.20):
+            self.frame(at)
+            self.assertNotIn("STOP", self.peer.sent)
+        self.assertTrue(self.peer.sent[-1].startswith("MECANUM_STREAM 65 2 0 "))
+
+    def test_a_missing_frame_stops_before_the_firmware_watchdog(self):
+        self.frame(1.00)
+        self.now = 1.10
+        self.link._service(self.now)
+        self.assertTrue(self.peer.sent[-1].startswith("MECANUM_STREAM "))
+        self.now = 1.205
+        self.link._service(self.now)
+        self.assertEqual(self.peer.sent[-1], "STOP")
+        # STOP 必须早于 send_by（最后允许的续期时刻），否则固件会先报 stream_timeout。
+        self.assertLess(self.now, 1.00 + .24)
+
+    def test_an_80_ms_lease_is_stopped_before_the_car_can_move(self):
+        """回归证据：旧值 80 ms 时守卫在发车约 30 ms 后就 STOP，电机根本没转起来。"""
+        self.now = 1.00
+        self.assertTrue(self.link.stream(65, 2, 0, valid_until=1.0 + .12))
+        self.link._service(self.now)
+        self.assertLessEqual(int(self.peer.sent[-1].split()[-1]), 80)
+        self.now = 1.045
+        self.link._service(self.now)
+        self.assertEqual(self.peer.sent[-1], "STOP")
+
+
 class HandshakeFailureTest(unittest.TestCase):
+    def test_partial_caps_is_retried_before_claiming_control(self):
+        class PartialCapsFirmware(FakeFirmware):
+            owner_until = 0.0
+
+            @property
+            def in_waiting(self):
+                return len(self._rx)
+
+            def read(self, count):
+                count = min(count, 31)
+                data = bytes(self._rx[:count])
+                del self._rx[:count]
+                return data
+
+            def _handle(self, line):
+                now = time.time()
+                if line == "MODE CHASSIS" or (line == "PING" and now < self.owner_until):
+                    self.owner_until = now + .4
+                if line == "CAPS":
+                    self._emit(STREAM_CAPS)
+                    self._emit(FULL_PWM_STREAM_CAPS)
+                    if self.sent.count("CAPS") > 1:
+                        self._emit(CHASSIS_CAPS)
+                elif line.startswith("LAYOUT ") and now >= self.owner_until:
+                    self._emit("ERROR select MODE before control")
+                else:
+                    super()._handle(line)
+
+        peer = PartialCapsFirmware()
+        link = ChassisLink("FAKE", serial_factory=lambda **_: peer, strict=True,
+                           require_full_pwm=True, heartbeat_s=.1)
+        link.start()
+        try:
+            self.assertTrue(link.wait_ready(2))
+            self.assertEqual(peer.sent[:peer.sent.index("MODE CHASSIS")], ["WHO", "CAPS", "CAPS"])
+            self.assertFalse(peer.closed)
+        finally:
+            link.close()
+
+    def test_lost_layout_reply_is_retried_on_the_open_port(self):
+        class DropsFirstLayoutReply(FakeFirmware):
+            def _handle(self, line):
+                if not line.startswith("LAYOUT ") or self.sent.count(line) > 1:
+                    super()._handle(line)
+
+        peer = DropsFirstLayoutReply()
+        link = ChassisLink("FAKE", serial_factory=lambda **_: peer, strict=True, heartbeat_s=.2)
+        link.start()
+        try:
+            self.assertTrue(link.wait_ready(2))
+            self.assertEqual(peer.sent.count("LAYOUT ADBC 1 1 1 1"), 2)
+            self.assertEqual(peer.sent.count("MODE CHASSIS"), 1)
+            self.assertFalse(peer.closed)
+        finally:
+            link.close()
+
+    def test_a_retry_waits_for_the_previous_open_to_release_the_port(self):
+        opening, release, retry_opened = Event(), Event(), Event()
+        first_peer, retry_peer = FakeFirmware(), FakeFirmware()
+
+        def slow_open(**_):
+            opening.set()
+            release.wait(2)
+            return first_peer
+
+        def open_retry(**_):
+            retry_opened.set()
+            return retry_peer
+
+        previous = ChassisLink("COM_TEST", serial_factory=slow_open)
+        retry = ChassisLink("com_test", serial_factory=open_retry)
+        previous.start()
+        try:
+            self.assertTrue(opening.wait(1))
+            previous.close()
+            retry.start()
+            self.assertFalse(retry_opened.wait(.1))
+            release.set()
+            self.assertTrue(retry.wait_ready(1))
+            self.assertTrue(first_peer.closed)
+            self.assertEqual(first_peer.sent, [])
+        finally:
+            release.set()
+            previous.close()
+            retry.close()
+
+    def test_lost_mode_during_layout_restarts_the_handshake_in_place(self):
+        class LosesModeOnce(FakeFirmware):
+            def _handle(self, line):
+                if line.startswith("LAYOUT ") and self.sent.count(line) == 1:
+                    self._emit("ERROR select MODE before control")
+                else:
+                    super()._handle(line)
+
+        peer = LosesModeOnce()
+        link = ChassisLink("FAKE", serial_factory=lambda **_: peer, strict=True)
+        link.start()
+        try:
+            self.assertTrue(link.wait_ready(1))
+            self.assertEqual(peer.sent.count("MODE CHASSIS"), 2)
+            self.assertFalse(peer.closed)
+        finally:
+            link.close()
+
+    def test_a_lost_initial_who_is_retried_on_the_same_port(self):
+        class DropsFirstWho(FakeFirmware):
+            def _handle(self, line):
+                if line != "WHO" or self.sent.count("WHO") > 1:
+                    super()._handle(line)
+
+        peer = DropsFirstWho()
+        link = ChassisLink("FAKE", serial_factory=lambda **_: peer)
+        link.start()
+        try:
+            self.assertTrue(link.wait_ready(2))
+            self.assertEqual(peer.sent[:3], ["WHO", "WHO", "CAPS"])
+        finally:
+            link.close()
+
     def test_serial_open_returning_after_cancellation_never_sends_a_command(self):
         fake = FakeFirmware()
 
@@ -682,7 +1153,7 @@ class HandshakeFailureTest(unittest.TestCase):
 
     def test_timeout_reports_the_phase_it_stalled_in(self):
         class StallsAfterWho:
-            """回 WHO，但不回 MODE_OK，卡在 MODE 阶段。"""
+            """回 WHO，但不回 CAPS，卡在申请控制权前。"""
 
             def __init__(self):
                 self.rx = b"UNIFIED_ROBOT 1 mode=DRY_RUN\r\n"
@@ -701,7 +1172,7 @@ class HandshakeFailureTest(unittest.TestCase):
                            connect_timeout_s=30.0, heartbeat_s=0.05)
         link.start()
         try:
-            with self.assertRaisesRegex(ChassisError, "停在 MODE 阶段，已收到 1 条回包"):
+            with self.assertRaisesRegex(ChassisError, "停在 CAPS_BEFORE_MODE 阶段，已收到 1 条回包"):
                 link.wait_ready(0.5)
         finally:
             link.close()
@@ -742,6 +1213,207 @@ class IntegrationTest(unittest.TestCase):
             self.assertLessEqual(error, config.pos_tol_mm + 1e-6)
         finally:
             link.close()
+
+
+class CapsCacheTest(unittest.TestCase):
+    """CAPS 是蓝牙握手唯一的大突发包，用缓存跳过它；缓存绝不能挡住握手。"""
+
+    def make_peer(self, **caps):
+        class CachedCapsFirmware(FakeFirmware):
+            def _handle(self, line):
+                if line == "CAPS":
+                    self._emit(STREAM_CAPS)
+                    self._emit(FULL_PWM_STREAM_CAPS)
+                super()._handle(line)
+
+        for name, value in caps.items():
+            setattr(CachedCapsFirmware, name, value)
+        return CachedCapsFirmware()
+
+    def make_link(self, peer, folder, **kwargs):
+        options = dict(serial_factory=lambda **_: peer, strict=True,
+                       require_full_pwm=True, heartbeat_s=.05,
+                       caps_cache=Path(folder) / "caps.json")
+        options.update(kwargs)
+        return ChassisLink("COM6", **options)
+
+    def test_the_first_handshake_asks_for_caps_and_the_second_skips_it(self):
+        with TemporaryDirectory() as folder:
+            first = self.make_peer()
+            link = self.make_link(first, folder)
+            link.start()
+            try:
+                self.assertTrue(link.wait_ready(2))
+                self.assertIn("CAPS", first.sent)
+                self.assertFalse(link.caps_from_cache)
+            finally:
+                link.close()
+            self.assertTrue((Path(folder) / "caps.json").is_file())
+
+            second = self.make_peer()
+            link = self.make_link(second, folder)
+            link.start()
+            try:
+                self.assertTrue(link.wait_ready(2))
+                # 握手只剩小包，完全不碰 456 字节的 CAPS 突发。
+                self.assertNotIn("CAPS", second.sent)
+                self.assertEqual(second.sent[:4], ["WHO", "MODE CHASSIS",
+                                                   "LAYOUT ADBC 1 1 1 1", "STATUS"])
+                self.assertTrue(link.caps_from_cache)
+                self.assertTrue(link.ready)
+            finally:
+                link.close()
+
+    def test_a_cache_that_cannot_satisfy_the_requirements_falls_back_to_caps(self):
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "caps.json"
+            # 缓存自称没有 100% 直接 PWM 的固件能力，与 require_full_pwm 冲突。
+            path.write_text(json.dumps({"COM6": {"saved_at": time.time(), "lines": [
+                "CAPS MOTORS=ABCD PINS=FOUR_V1", CHASSIS_CAPS]}}), encoding="utf-8")
+            peer = self.make_peer()
+            link = self.make_link(peer, folder)
+            link.start()
+            try:
+                self.assertTrue(link.wait_ready(2))
+                self.assertIn("CAPS", peer.sent)      # 退回完整查询
+                self.assertFalse(link.caps_from_cache)
+                self.assertIsNotNone(link.caps_cache_miss)   # 记下为什么不用缓存
+                self.assertTrue(link.ready)
+            finally:
+                link.close()
+
+    def test_a_partial_cache_is_never_used(self):
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "caps.json"
+            # 只收到前半段（实测就是这么丢的）：没有 CHASSIS_CAPS，不能用。
+            path.write_text(json.dumps({"COM6": {"saved_at": time.time(), "lines": [
+                "CAPS MOTORS=ABCD PINS=FOUR_V2"]}}), encoding="utf-8")
+            peer = self.make_peer()
+            link = self.make_link(peer, folder)
+            link.start()
+            try:
+                self.assertTrue(link.wait_ready(2))
+                self.assertIn("CAPS", peer.sent)
+                self.assertFalse(link.caps_from_cache)
+            finally:
+                link.close()
+
+    def test_an_expired_or_foreign_port_cache_is_ignored(self):
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "caps.json"
+            path.write_text(json.dumps({
+                "COM6": {"saved_at": time.time() - CAPS_CACHE_TTL_S - 1, "lines": [
+                    "CAPS MOTORS=ABCD PINS=FOUR_V2", CHASSIS_CAPS]},
+                "COM9": {"saved_at": time.time(), "lines": [
+                    "CAPS MOTORS=ABCD PINS=FOUR_V2", CHASSIS_CAPS]}}), encoding="utf-8")
+            peer = self.make_peer()
+            link = self.make_link(peer, folder)
+            link.start()
+            try:
+                self.assertTrue(link.wait_ready(2))
+                self.assertIn("CAPS", peer.sent)
+                self.assertFalse(link.caps_from_cache)
+            finally:
+                link.close()
+
+    def test_an_unreadable_cache_file_never_blocks_the_handshake(self):
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "caps.json"
+            path.write_text("{not json", encoding="utf-8")
+            peer = self.make_peer()
+            link = self.make_link(peer, folder)
+            link.start()
+            try:
+                self.assertTrue(link.wait_ready(2))
+                self.assertIn("CAPS", peer.sent)
+                self.assertTrue(link.ready)
+            finally:
+                link.close()
+
+    def test_a_stale_cache_is_dropped_after_a_failed_cached_handshake(self):
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "caps.json"
+            path.write_text(json.dumps({"COM6": {"saved_at": time.time(), "lines": [
+                "CAPS MOTORS=ABCD PINS=FOUR_V2", CHASSIS_CAPS,
+                FULL_PWM_STREAM_CAPS]}}), encoding="utf-8")
+
+            class RejectsLayout(FakeFirmware):
+                def _handle(self, line):
+                    if line.startswith("LAYOUT "):
+                        self._emit("ERROR stop before changing layout")
+                        return
+                    super()._handle(line)
+
+            link = self.make_link(RejectsLayout(), folder)
+            link.start()
+            try:
+                with self.assertRaises(ChassisError):
+                    link.wait_ready(2)
+            finally:
+                link.close()
+            # 走缓存却没能到 READY：缓存被丢掉，下次重新查完整能力。
+            entries = json.loads(path.read_text(encoding="utf-8"))
+            self.assertNotIn("COM6", entries)
+
+    def test_fake_ports_never_touch_the_real_cache(self):
+        link = ChassisLink("FAKE", caps_cache=False)
+        self.assertIsNone(link._cache_file())
+        # 默认位置也只对实机端口启用，避免离线测试污染本机缓存。
+        self.assertIsNone(ChassisLink("FAKE")._cache_file())
+        self.assertIsNotNone(ChassisLink("COM6")._cache_file())
+
+
+class BluetoothPortFilterTest(unittest.TestCase):
+    """COM7 是 Windows 给 SPP 服务建的空占位端口，必须排除。
+
+    2026-12-01 07:18 那局的回归：COM6 短暂打不开后「换端口重试」换到了
+    COM7，而 COM7 背后没有设备——打开不报错、每次写都 `Write timeout`，
+    于是自动重连次数在一个死端口上被耗光。
+    """
+
+    REAL = ("COM6", "BTHENUM\\{00001101-0000-1000-8000-00805F9B34FB}_LOCALMFG&0046"
+                    "\\A&37C18D5E&0&2CBCBB9F962E_C00000000")
+    PLACEHOLDER = ("COM7", "BTHENUM\\{00001101-0000-1000-8000-00805F9B34FB}_LOCALMFG&0000"
+                          "\\A&37C18D5E&0&000000000000_00000006")
+
+    def fake_comports(self, *pairs):
+        class Port:
+            def __init__(self, device, hwid):
+                self.device, self.hwid = device, hwid
+        return [Port(device, hwid) for device, hwid in pairs]
+
+    def test_the_zero_mac_placeholder_port_is_excluded(self):
+        from serial.tools import list_ports as real
+        with mock.patch.object(real, "comports",
+                               return_value=self.fake_comports(self.REAL, self.PLACEHOLDER)):
+            self.assertEqual(bluetooth_ports(), ["COM6"])
+
+    def test_a_real_mac_port_is_kept(self):
+        from serial.tools import list_ports as real
+        with mock.patch.object(real, "comports", return_value=self.fake_comports(self.REAL)):
+            self.assertEqual(bluetooth_ports(), ["COM6"])
+
+    def test_only_placeholders_yields_nothing(self):
+        """只剩空占位端口时宁可返回空，让上层继续用配置端口。"""
+        from serial.tools import list_ports as real
+        with mock.patch.object(real, "comports",
+                               return_value=self.fake_comports(self.PLACEHOLDER)):
+            self.assertEqual(bluetooth_ports(), [])
+
+    def test_non_bluetooth_ports_are_ignored(self):
+        from serial.tools import list_ports as real
+        with mock.patch.object(real, "comports", return_value=self.fake_comports(
+                ("COM3", "USB VID:PID=1A86:7523"), self.REAL)):
+            self.assertEqual(bluetooth_ports(), ["COM6"])
+
+    def test_two_real_ports_are_both_kept(self):
+        other = ("COM9", "BTHENUM\\{00001101-0000-1000-8000-00805F9B34FB}_LOCALMFG&0046"
+                         "\\A&37C18D5E&0&AABBCCDDEEFF_C00000000")
+        from serial.tools import list_ports as real
+        with mock.patch.object(real, "comports",
+                               return_value=self.fake_comports(self.REAL, other,
+                                                               self.PLACEHOLDER)):
+            self.assertEqual(bluetooth_ports(), ["COM6", "COM9"])
 
 
 if __name__ == "__main__":

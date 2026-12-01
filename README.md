@@ -2,7 +2,7 @@
 
 Windows 实机链路为手机俯视取图 → USB/scrcpy → Python/OpenCV/ONNX → 蓝牙 SPP → ESP32 麦轮底盘。场地 1.2 m × 1.2 m，蓝黄各半，红块共 20 个，90 秒内己方剩余红块更少者胜。
 
-![实车](docs/media/实车图.jpg)
+![实车](docs/PRE_3/素材/实车图.jpg)
 
 双击 [日常工具.cmd](tools/日常工具.cmd) 打开菜单。手机接入、标定、遥控和清扫步骤见 [操作手册](docs/手机接入与自主清扫手册.md)。当前进度和待验收项见 [交接说明](交接说明.md)，开发约定见 [AGENTS.md](AGENTS.md)。
 
@@ -23,7 +23,7 @@ Windows 实机链路为手机俯视取图 → USB/scrcpy → Python/OpenCV/ONNX 
 - `training/` 包含 YOLO 训练脚本和备用 Colab 笔记本。
 - `src/sweep_robot/` 包含共用纯 Python 策略、ROS 2 适配和离线测试。
 - `competition_robot/`、`src/sweep_robot_gazebo/` 保存 Gazebo 模型、生成器和插件。h15 仿真保持暂停。
-- `docs/PRE_2/`、`docs/PRE_3/`、`docs/PRE_4/` 保存各次汇报，`docs/media/` 保存素材。
+- `docs/PRE_2/` 至 `docs/PRE_5/` 保存各次汇报，照片和视频放在对应汇报的 `素材/` 目录。
 - `vendor/` 保存队友原始源码包，`archive/deliverables/` 保存对应 zip，`records/` 保存历史轨迹。
 
 Python 环境、`.deps*`、`tools/*-venv/`、`tools/pio-*`、`hardware/workbench/`、`log/` 和训练产物仅在本机，已由 `.gitignore` 排除。完整 scrcpy 与运行环境位于 `E:\scrcpy\scrcpy-win64-v5.0.1`。

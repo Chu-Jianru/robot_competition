@@ -20,7 +20,7 @@ import numpy as np
 from calibrated_blocks import detect_calibrated_blocks
 from block_tracks import BlockStabilizer
 from capture_hi import rotate
-from chassis_link import ChassisLink, STREAM_MIN_MS, STREAM_SEND_MARGIN_S
+from chassis_link import ChassisLink, STREAM_MIN_MS, STREAM_SEND_MARGIN_S, bluetooth_ports
 from detection_flags import obstacles_enabled
 from field_view import FieldCalibration
 from field_vision import HSV, _obstacles, find_seam, floor_geometry, image_to_world, rectified_floor_border
@@ -34,15 +34,39 @@ from vision_status import show_status_title, vision_wait_reason
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / "src" / "sweep_robot"))
 from sweep_robot.competition_policy import wrap
-from sweep_policy import MOTION_HORIZON_S, OUTLINE, SHORT_HORIZON_S, SHORT_LEASE_S, SweepPolicy, estimate_motion
+from sweep_policy import MOTION_HORIZON_S, OUTLINE, SHORT_HORIZON_S, SHORT_LEASE_S, SweepPolicy, estimate_motion, world
 
-DURATION = 90.0
+DURATION = 90.0        # 仅在传 --duration 时生效；默认不限时
 MAX_AGE = 0.35
 STREAM_RESERVE = STREAM_MIN_MS / 1000 + STREAM_SEND_MARGIN_S
+# 短驱动（贴墙、微调、接近航点）复用同一帧的上限。旧实现要求「必须是全新帧」，
+# 但实测 frame_age_ms 平均 172 ms、20% 超过 200 ms，根本做不到每 150 ms 换帧：
+# 一局 52 次 `short drive needs new frame`，反复空等或判 HOLD 发 STOP，形成
+# 「停一下、动一下」的抖动，把蓝牙往返量抬高三成以上。
+# 取 250 ms：仍明显严于 MAX_AGE(350 ms)，净空判据本身不放宽，只是允许
+# 同一帧在还够新时再确认一次。
+SHORT_REUSE_AGE_S = .250
+# 非短驱动的运动指令最少要覆盖多久：固件租期上限 150 ms + 续期间隔 75 ms +
+# 停止余量 40 ms，再按最慢的 4 Hz 画面留余量，取 340 ms。
+#
+# 背景：画面送达时已经过了 150–250 ms，按「最新画面 + MAX_AGE(350 ms)」算出来的
+# 租期只剩 60–135 ms；续期 75 ms 才排一次，租期守卫在 30–50 ms 后就发 STOP，
+# 于是每一帧都变成「发一条 STREAM → 30–50 ms 后 STOP → 下一帧再 STREAM」。
+# 实机 2026-12-01 10:12 那局 400 条串口记录里有 104 条 STREAM、36 次守卫 STOP，
+# 每次停车固件还要回 `STOPPED` 加四条 `ENC`，蓝牙回包队列就是这样被顶满的。
+#
+# 这只改「允许续期到什么时候」，不放松停车：固件租期仍封顶 150 ms，画面真的
+# 停了会走 `fresh()` 的 HOLD 分支主动停车，链路断掉则最后一条租期到点自停。
+MIN_STREAM_SPAN_S = .34
 # 蓝牙掉线后自动重连：固件连续驱动租期只有 150 ms，链路一断车必定自己停，
 # 所以主机可以放心反复重连。Windows 重建 RFCOMM 常常要 10–30 s，给足次数。
 AUTO_RETRY_S = 3.0
 AUTO_RETRIES = 8
+# 端口打不开（Windows 错误 121「信号灯超时时间已到」）时翻倍退避：
+# 那个状态下每 3 s 敲一次 open 只会把蓝牙栈越搅越乱。
+RETRY_BACKOFF_MAX_S = 30.0
+# --record 的上限：一局 90 s 按 0.4 s 一帧约 225 张，留足余量但不至于写满磁盘。
+RECORD_MAX_FRAMES = 900
 # 暂停后条件自行满足时自动恢复，不再等人工按空格；留一小段沉降时间，
 # 避免刚恢复就抢在停车回执和稳定位姿之前发车。
 AUTO_RESUME_DELAY_S = 0.5
@@ -60,6 +84,9 @@ FINISH_STOP_TIMEOUT_S = 1.5
 # 所以恢复到「可以重新出发」≈ 1.05 + 0.18 ≈ 1.23 s，再出第一条指令还要多几帧。
 # 画面抖一次就花掉这么久；90 秒内每抖 5 次约损失 7% 比赛时间。
 PAUSE_COST_S = 1.05 + .18
+# 位姿跳变要连续这么多帧才停车：单帧误识别只丢一帧，不值得付一次暂停的代价
+# （一次暂停至少 1.23 s，还可能触发蓝牙重连，实测吃过 17.6 s）。
+POSE_JUMP_LIMIT = 2
 
 
 class TaskState(str, Enum):
@@ -77,7 +104,10 @@ class TaskState(str, Enum):
 
 
 BLOCK_OVERLAP_LIMIT = .70
-WINDOW = "Sweep Robot | B/Y home | SPACE start | Q / Esc stop"
+WINDOW = "Push Block Robot"
+# 窗口标题只放英文短状态：中文长句会占满标题栏（Windows 上还会被截断），
+# 详细原因留在画面顶栏和控制台里。
+WINDOW_TITLE = "Push Block Robot"
 TASK_LOG_DIR = HERE.parent / "log" / "task_runs"
 DRIVE_CONFIG_PATH = HERE / "task_drive.json"
 # 车顶 tag 被视差推到标定四边形外的容差；超过这个距离仍判为离场。
@@ -86,13 +116,10 @@ TAG_EDGE_TOLERANCE_MM = 60.0
 BLOCK_EDGE_TOLERANCE_MM = 80.0
 # 画布边缘额外保留的像素，避免贴墙轮廓在画布边界上被二次截断。
 EDGE_BLEED_PX = 8
-# 车顶 tag 中心到车体红色部件（四个轮子）的外接半径。实测 23 张实拍图中，
-# 最远的车轮距 tag 中心约 107 mm；地面红块到最近 tag 的 P25 是 280 mm。
-# 取 140 mm：覆盖全部实测车轮，且离地面红块分布留出约 2 倍余量。
-OWN_RED_RADIUS_MM = 140.0
-# 命中上述半径、且轮廓面积小于该值才判为车轮。正在推的红块即便紧贴车身，
-# 只要面积正常就仍然保留给规划器，避免把要扫的块一并丢掉。
-OWN_RED_MAX_AREA_MM2 = 700.0
+# 注意：曾经还有一个 `OWN_RED_RADIUS_MM` / `OWN_RED_MAX_AREA_MM2` 判据，
+# 用「以车顶 tag 为圆心、半径 140 mm 的圆」排除自车红轮。它已经删除，原因见
+# `observe()` 里排除车轮那一段的说明：那个圆同时罩住了刷子前方的推送区，
+# 会让正在推的物块从视野里消失。现在只按 `ROBOT_WHEELS` 的实际多边形排除。
 
 # Roof tag sits ahead of chassis centre and right of its lateral midpoint.
 # These outlines follow the observed real car in tag-relative metres (forward, left).
@@ -206,6 +233,169 @@ def overlapping_boxes(a, b):
     return width > 0 and height > 0 and width * height > BLOCK_OVERLAP_LIMIT * smaller_area
 
 
+# 路线按段着色：推送=橙、通行=青、原地转向=灰、退出接触=粉、换站位=绿。
+ROUTE_COLORS = {
+    'push': (40, 190, 255),
+    'transit': (230, 220, 30),
+    'turn': (205, 205, 205),
+    'retreat': (255, 170, 205),
+    'reposition': (120, 230, 90),
+}
+ROUTE_LABELS = {'push': 'P', 'transit': 'T', 'turn': 'N', 'retreat': 'R', 'reposition': 'S'}
+# 线一律垫一层深色描边：场地一半黄一半蓝，单色线在某一半上会糊掉。
+ROUTE_SHADOW = (24, 22, 20)
+GHOST_COLOR = (90, 255, 90)
+
+
+def field_to_display(point, scene, origin, scale):
+    """策略坐标（米）→ 预览画布像素。
+
+    `observe` 对黄区起跑做了半转：`scene` 的 x/y 都乘过 `direction`，
+    所以换回画布时也要乘同一个 `direction`；`seam_bias` 是分界线在策略
+    坐标里的偏移，黄区时为负值，同样按 `direction` 折算。
+
+    旧写法把 x 写成 `direction * (x + .6)`，黄区起跑时整条路线会左移 1.2 m
+    （600 px）、几乎全在画布外，预览里看不到路线。
+    """
+    x, y = point
+    direction = -1 if scene["home_side"] == "yellow" else 1
+    return (round(origin + (.6 + direction * x) * scale),
+            round(origin + (.6 - direction * (y + scene["seam_bias"])) * scale))
+
+
+def smooth_path(points, *, radius=40., samples=6):
+    """折线 → 圆角后的点列分段：`[(点列, 段序号), ...]`。
+
+    每个内部顶点用二次贝塞尔替换：两个切点取在邻边上，控制点就是顶点本身。
+    二次贝塞尔整段落在「切点—顶点—切点」三角形内，所以圆角**不会拱出折线**，
+    路线仍然只走原来的通道，只是拐弯处不再是尖角。
+    共线（几乎不转弯）和零长度段（原地转向）不切角，保留原顶点。
+    """
+    if len(points) < 2:
+        return []
+    if len(points) == 2:
+        return [(list(points), 0)]
+    cuts = {}
+    for j in range(1, len(points) - 1):
+        a, b, c = points[j - 1], points[j], points[j + 1]
+        v1 = (b[0] - a[0], b[1] - a[1])
+        v2 = (c[0] - b[0], c[1] - b[1])
+        l1, l2 = math.hypot(*v1), math.hypot(*v2)
+        if min(l1, l2) < 1.:
+            continue
+        if abs(v1[0] * v2[1] - v1[1] * v2[0]) / (l1 * l2) < .05:
+            continue                       # 近乎共线，不需要圆角
+        t = min(radius, .45 * l1, .45 * l2)
+        cuts[j] = ((b[0] - v1[0] / l1 * t, b[1] - v1[1] / l1 * t),
+                   (b[0] + v2[0] / l2 * t, b[1] + v2[1] / l2 * t), b)
+    chunks = []
+    for k in range(len(points) - 1):
+        start = cuts[k][1] if k in cuts else points[k]
+        end = cuts[k + 1][0] if (k + 1) in cuts else points[k + 1]
+        chunks.append(([start, end], k))
+        if (k + 1) in cuts:
+            p1, p2, corner = cuts[k + 1]
+            chunks.append(([((1 - u) ** 2 * p1[0] + 2 * (1 - u) * u * corner[0] + u ** 2 * p2[0],
+                             (1 - u) ** 2 * p1[1] + 2 * (1 - u) * u * corner[1] + u ** 2 * p2[1])
+                            for u in (i / samples for i in range(1, samples + 1))], k + 1))
+    return chunks
+
+
+def dashed_line(display, a, b, color, *, dash=8., gap=6., thickness=1):
+    """短虚线：预测连线用它，和实线的执行路线区分开。"""
+    length = math.hypot(b[0] - a[0], b[1] - a[1])
+    if length < 1.:
+        return
+    ux, uy = (b[0] - a[0]) / length, (b[1] - a[1]) / length
+    step = dash + gap
+    distance = 0.
+    while distance < length:
+        end = min(distance + dash, length)
+        cv2.line(display, (round(a[0] + ux * distance), round(a[1] + uy * distance)),
+                 (round(a[0] + ux * end), round(a[1] + uy * end)), color, thickness, cv2.LINE_AA)
+        distance += step
+
+
+def arrow_head(display, tip, tail, color, *, size=10):
+    if math.hypot(tip[0] - tail[0], tip[1] - tail[1]) < 1.:
+        return
+    angle = math.atan2(tip[1] - tail[1], tip[0] - tail[0])
+    triangle = np.array([[tip[0], tip[1]],
+                         [tip[0] - size * math.cos(angle - .40), tip[1] - size * math.sin(angle - .40)],
+                         [tip[0] - size * math.cos(angle + .40), tip[1] - size * math.sin(angle + .40)]],
+                        np.int32)
+    cv2.fillConvexPoly(display, triangle, color, cv2.LINE_AA)
+    cv2.polylines(display, [triangle], True, ROUTE_SHADOW, 1, cv2.LINE_AA)
+
+
+def draw_route(display, route, leg_index, pose, to_pixel, *, horizon=None, radius=40.):
+    """在预览窗上画「全局路线 + 当前一段 + 本帧预测落点」，相当于 RViz 的 global/local plan。
+
+    全局：`leg_index` 之后的各段按动作着色、拐角做圆角、途经点标动作字母。
+    局部：当前这一段加粗、末端画箭头，表示这一帧真正要执行的动作。
+    `horizon` 给出按本帧指令外推的落点（虚线 + 绿圈），即「局部路径终点」。
+
+    全部用 `LINE_AA` 画，每帧几十条短线段，开销在百微秒以内，相对一帧视觉
+    70–140 ms 可以忽略。绘制出错不能影响控制，由调用方按帧忽略异常。
+    """
+    if route is None or not route.legs:
+        return display
+    legs = route.legs
+    index = min(max(0, leg_index), len(legs) - 1)
+    start = to_pixel(pose[:2])
+    points = [start] + [to_pixel(leg.point) for leg in legs[index:]]
+    # 1) 路线本体：圆角分段，当前段加粗，所有线都垫一层深色描边。
+    for chunk, k in smooth_path(points, radius=radius):
+        leg = legs[index + k]
+        color = ROUTE_COLORS.get(leg.mode, (200, 200, 200))
+        thick = k == 0
+        stroke = np.int32([np.round(chunk)])
+        cv2.polylines(display, stroke, False, ROUTE_SHADOW, 5 if thick else 3, cv2.LINE_AA)
+        cv2.polylines(display, stroke, False, color, 3 if thick else 2, cv2.LINE_AA)
+    # 2) 途经点：原地转向画圆弧，其余画圆点。当前段末端交给箭头，不再画点。
+    for i in range(index + 2, len(legs)):
+        leg = legs[i]
+        goal = to_pixel(leg.point)
+        color = ROUTE_COLORS.get(leg.mode, (200, 200, 200))
+        if leg.mode == 'turn':
+            cv2.ellipse(display, goal, (8, 8), 0, 20, 310, ROUTE_SHADOW, 3, cv2.LINE_AA)
+            cv2.ellipse(display, goal, (8, 8), 0, 20, 310, color, 2, cv2.LINE_AA)
+        else:
+            cv2.circle(display, goal, 5, ROUTE_SHADOW, -1, cv2.LINE_AA)
+            cv2.circle(display, goal, 4, color, -1, cv2.LINE_AA)
+    # 3) 动作字母放在每段中点并朝左侧偏一点，避开途经点和箭头。
+    for k, leg in enumerate(legs[index:]):
+        a, b = points[k], points[k + 1]
+        color = ROUTE_COLORS.get(leg.mode, (200, 200, 200))
+        dx, dy = b[0] - a[0], b[1] - a[1]
+        length = math.hypot(dx, dy)
+        if length > 24:
+            anchor = (round((a[0] + b[0]) / 2 - dy / length * 15 - 4),
+                      round((a[1] + b[1]) / 2 + dx / length * 15 + 5))
+        else:
+            anchor = (b[0] + 11, b[1] + 15)
+        size = .46 if k == 0 else .38
+        label = ROUTE_LABELS.get(leg.mode, '?')
+        cv2.putText(display, label, anchor, cv2.FONT_HERSHEY_SIMPLEX, size, ROUTE_SHADOW, 3, cv2.LINE_AA)
+        cv2.putText(display, label, anchor, cv2.FONT_HERSHEY_SIMPLEX, size, color, 1, cv2.LINE_AA)
+    # 4) 车位、当前段箭头（压在前 3/4 处，目的地留给途经点标记）、预测落点。
+    cv2.circle(display, start, 8, ROUTE_SHADOW, 3, cv2.LINE_AA)
+    cv2.circle(display, start, 8, (240, 240, 240), 2, cv2.LINE_AA)
+    if math.dist(points[0], points[1]) > 40:
+        a, b = points[0], points[1]
+        arrow_head(display,
+                   (round(a[0] + (b[0] - a[0]) * .74), round(a[1] + (b[1] - a[1]) * .74)),
+                   (round(a[0] + (b[0] - a[0]) * .40), round(a[1] + (b[1] - a[1]) * .40)),
+                   ROUTE_COLORS.get(legs[index].mode, (200, 200, 200)))
+    if horizon is not None:
+        ghost = to_pixel(horizon[:2])
+        dashed_line(display, start, ghost, GHOST_COLOR)
+        cv2.circle(display, ghost, 7, ROUTE_SHADOW, 3, cv2.LINE_AA)
+        cv2.circle(display, ghost, 7, GHOST_COLOR, 2, cv2.LINE_AA)
+        cv2.circle(display, ghost, 1, GHOST_COLOR, -1, cv2.LINE_AA)
+    return display
+
+
 def distinct_blocks(blocks):
     kept = []
     for index in sorted(range(len(blocks)), key=lambda i: blocks[i].priority, reverse=True):
@@ -311,9 +501,9 @@ def observe(image, calib, stamp, stats=None, detector=None, *, home_side="blue",
                                        math.radians(pose.heading_deg))
     # 车高视差会把贴墙的车心投影推到四边形外侧一点；留一个小容差，更远仍判为离场。
     tolerance = TAG_EDGE_TOLERANCE_MM / 1000
-    outside = robot is not None and not (-.6 - tolerance < robot[0] < .6 + tolerance
-                                         and -.6 - tolerance < robot[1] + bias < .6 + tolerance)
-    if home_side is None and robot is not None and not outside:
+    tag_outside = robot is not None and not (-.6 - tolerance < robot[0] < .6 + tolerance
+                                             and -.6 - tolerance < robot[1] + bias < .6 + tolerance)
+    if home_side is None and robot is not None and not tag_outside:
         home_side = "blue" if robot[1] < 0 else "yellow"
     direction = -1 if home_side == "yellow" else 1
     if stats is not None:
@@ -340,7 +530,6 @@ def observe(image, calib, stamp, stats=None, detector=None, *, home_side="blue",
     wheels = ([] if pose is None else [project_robot_outline(wheel, pose, calib.mm_per_px, offset=off)
                                        for wheel in ROBOT_WHEELS])
     wheel_bounds = [(wheel.min(axis=0), wheel.max(axis=0)) for wheel in wheels]
-    tag_center = None if pose is None else np.asarray(pose.center_px, np.float32) + off
     wheel_hits = 0
     projected = []
     for block in detections:
@@ -351,24 +540,31 @@ def observe(image, calib, stamp, stats=None, detector=None, *, home_side="blue",
         # 中心在场地外、但轮廓有相当部分压在场内的贴墙块要保留：此前它被整体
         # 丢弃，或者被边界截断后尺寸算小，策略因此低估墙边那一堆。
         if (x < off or x >= off + calib.size or y < off or y >= off + calib.size):
-            outside = max(off - x, x - (off + calib.size), off - y, y - (off + calib.size))
-            if outside > BLOCK_EDGE_TOLERANCE_MM / calib.mm_per_px:
+            edge_distance_px = max(off - x, x - (off + calib.size), off - y, y - (off + calib.size))
+            if edge_distance_px > BLOCK_EDGE_TOLERANCE_MM / calib.mm_per_px:
                 continue
         elif cv2.pointPolygonTest(border, (float(x - off), float(y - off)), False) < 0:
             continue
         # 自车轮子是红色，会被当成己方红块；对方车也有红轮，同样会误算成对方红块。
-        # 车顶 tag 一定在车上，所以「紧贴 tag + 面积偏小」是自车/对方车红色部件的
-        # 可靠特征：实测车轮距 tag 中心 76–107 mm，而地面红块到最近 tag 的 P25 是
-        # 280 mm。这里只排除这一小片区域，且要求面积偏小——正在推的红块紧贴车身
-        # 但面积正常，必须留给规划器。
+        # **只按轮子的实际多边形排除**（上一段），不要再叠一个「以 tag 为圆心的
+        # 半径圆」。
+        #
+        # 曾经还有第二道判据：中心距 tag < 140 mm 且面积 < 700 mm² 就当车轮丢掉。
+        # 它是错的，而且是「推一下就换路线、粉色段永不执行」的关键原因：
+        #   - 轮子多边形全在 tag **后方**（forward -14 ~ -144 mm）；
+        #   - 刷子在 tag **前方**（+58 mm）；
+        #   - 而 140 mm 圆把 tag 前方也一起罩住了。
+        # 推送时物块恰恰要在刷前 0~110 mm —— 完全落在那个圆里，于是物块一进入
+        # 推送位置就从视野消失，策略看到「刷前无物块」，判定推空气、丢弃路线，
+        # 下一帧物块又出现、再选同一条车道，来回循环。
+        # 标准红块 20 mm 见方 = 400 mm²，远小于 700 mm² 的面积阈值，挡不住。
+        #
+        # 轮子多边形是精确的：实测推送区（刷前 70~110 mm）从不在任何轮子多边形内，
+        # 而真正的红轮一定落在多边形里。所以保留多边形判据就够了。
         low, high = contour.min(axis=0), contour.max(axis=0)
         if any(np.all(low >= wheel_low) and np.all(high <= wheel_high)
                and all(cv2.pointPolygonTest(wheel, tuple(map(float, point)), False) >= 0 for point in contour)
                for wheel, (wheel_low, wheel_high) in zip(wheels, wheel_bounds)):
-            continue
-        if (tag_center is not None
-                and np.hypot(x - tag_center[0], y - tag_center[1]) * calib.mm_per_px < OWN_RED_RADIUS_MM
-                and cv2.contourArea(contour) * (calib.mm_per_px ** 2) < OWN_RED_MAX_AREA_MM2):
             wheel_hits += 1
             continue
         priority = (float(block.get("score", 0.)), not block.get("size_inferred_seed", False),
@@ -433,7 +629,7 @@ def observe(image, calib, stamp, stats=None, detector=None, *, home_side="blue",
         scene["obstacle_shapes"] = [
             (direction * x, direction * y, long_half, short_half, angle)
             for (x, y), (angle, long_half, short_half) in zip(positions, shapes)]
-        if pose is None or outside:
+        if pose is None or tag_outside:
             scene["obstacle_count"] = len(positions)
             for (x, y), (angle, half_long, half_short) in zip(positions, shapes):
                 center = (off + (.6 + x) / metres, off + (.6 - y - bias) / metres)
@@ -444,7 +640,7 @@ def observe(image, calib, stamp, stats=None, detector=None, *, home_side="blue",
         if tag_error:
             reason = "tag detector unavailable"
         return fail(f"ID {tag_id}: {reason}", marked)
-    if outside:
+    if tag_outside:
         return fail("tag outside field", marked)
     scene["tag_pose_mm"] = (pose.x_mm, pose.y_mm, pose.heading_deg)
     # The planner's negative-y half is always home. A half-turn preserves the
@@ -541,6 +737,26 @@ class VisionWorker:
                 self.stop.wait(max(0., .10 - (self.clock() - began)))
         except Exception as error:
             self.error = error
+
+
+def motion_deadline(scene, after_plan, started, duration, *, short=False):
+    """这条运动指令的有效期截止时刻。
+
+    **不能只按「最新画面 + MAX_AGE」算。** 实测画面送达时已经过了 0.15–0.25 s，
+    再扣掉 `STREAM_SEND_MARGIN_S` 的停止余量，串口线程拿到的租期只剩 60–135 ms；
+    而续期 75 ms 才排一次、守卫又在「租期 − 40 ms」处发 STOP，于是每一帧都变成
+    「STREAM → 30–50 ms 后 STOP → 下一帧再 STREAM」。车只得到几十毫秒的脉冲，
+    固件还要为每次停车回 `STOPPED` 加四条 `ENC`，把蓝牙回包队列顶满。
+
+    这里保证常规驱动的一次下达至少覆盖 `MIN_STREAM_SPAN_S`：目标不变时由续期
+    接力，画面真停了会走 `fresh()` 的 HOLD 分支主动停车。短驱动仍用
+    `SHORT_LEASE_S`——贴墙、微调本来就要短租期。
+    """
+    end = min(max(scene["stamp"] + MAX_AGE, after_plan + MIN_STREAM_SPAN_S),
+              started + duration)
+    if short:
+        end = min(end, after_plan + SHORT_LEASE_S + STREAM_SEND_MARGIN_S)
+    return end
 
 
 def fresh(scene, now):
@@ -657,19 +873,157 @@ def stop_link(link, clock, *, timeout_s=FINISH_STOP_TIMEOUT_S):
     return "停车回执超时（已尽力停车，退出时仍会再发 STOP）"
 
 
+def make_recorder(target):
+    """把预览画面按节流存成 jpg，便于事后回看现场到底发生了什么。
+
+    设计约束：
+    - **只读**：不改策略、不改指令，只在 `imshow` 之后顺手写一张图；
+    - **不额外取流**：用的是主循环已经渲染好的 `display`，不会和任务抢相机；
+    - **有上限**：总帧数、总字节都有硬上限，不会写满磁盘；
+    - **默认关闭**：不传 `--record` 时返回 None，零开销。
+
+    `target` 可以是目录（自动建 `frames/`）或 `.jpg` 路径前缀。
+    """
+    if not target:
+        return None
+    target = Path(target)
+    root = target if target.suffix == "" else target.with_suffix("")
+    root.mkdir(parents=True, exist_ok=True)
+    index = [0]
+    written = [0]
+    last_at = [-math.inf]
+    meta = []
+
+    def record(now, display, scene, policy, label, motion_label):
+        # 0.4 s 一帧：一局 90 s 约 225 张，足够看清趋势又不会太大。
+        if now - last_at[0] < .4 or written[0] >= RECORD_MAX_FRAMES:
+            return
+        last_at[0] = now
+        written[0] += 1
+        index[0] += 1
+        path = root / f"{index[0]:05d}.jpg"
+        try:
+            cv2.imwrite(str(path), display, [cv2.IMWRITE_JPEG_QUALITY, 80])
+        except cv2.error:
+            return
+        route = getattr(policy, "route", None)
+        meta.append({
+            "frame": path.name,
+            "t": round(now, 3),
+            "label": label,
+            "motion": motion_label.strip(" |"),
+            "stage": getattr(policy, "stage", ""),
+            "phase": getattr(policy, "phase", ""),
+            "carrying": getattr(policy, "carrying", None),
+            "carry_count": getattr(policy, "carry_count", None),
+            "route_key": str(getattr(route, "key", "")) if route else "",
+            "route_count": getattr(route, "count", None) if route else None,
+            "route_legs": [leg.mode for leg in route.legs] if route else [],
+            "leg_index": getattr(policy, "leg_index", None),
+            "pose": [round(v, 4) for v in getattr(policy, "pose", ()) or ()],
+            "blocks": len(getattr(policy, "blocks", ()) or ()),
+        })
+
+    def close():
+        if meta:
+            (root / "index.json").write_text(
+                json.dumps(meta, ensure_ascii=False, indent=1), encoding="utf-8")
+        print(f"已录 {len(meta)} 帧到 {root}", flush=True)
+
+    record.close = close
+    return record
+
+
+def window_title(link, state, *, policy=None, paused=False, phase=''):
+    """窗口标题：一行英文短状态，够看出「在跑 / 停了 / 为什么停」。
+
+    以前标题里塞的是整句中文提示（「自主任务运行中 · 车内有物块，场地中间不许
+    垂直分界线倒车（留在 clusters 阶段重试，…）」），Windows 标题栏根本显示不下，
+    也没法一眼扫到关键信息。详细原因仍然在画面顶栏、控制台和日志里。
+    """
+    mode = 'RUN' if link else 'PREVIEW'
+    if state is TaskState.FINISHED:
+        return f"{WINDOW_TITLE} | {mode} | finished"
+    if state is TaskState.PAUSED or paused:
+        return f"{WINDOW_TITLE} | {mode} | paused"
+    if state is TaskState.READY:
+        return f"{WINDOW_TITLE} | {mode} | ready"
+    if state is TaskState.STARTING:
+        return f"{WINDOW_TITLE} | {mode} | starting"
+    if state is TaskState.WAITING:
+        return f"{WINDOW_TITLE} | {mode} | waiting"
+    parts = [WINDOW_TITLE, mode]
+    if policy is not None:
+        if getattr(policy, 'carrying', False):
+            parts.append('carrying')
+        parts.append(phase or getattr(policy, 'phase', ''))
+    return " | ".join(part for part in parts if part)
+
+
+def chassis_wait_label(port, problem):
+    if not problem:
+        return f"WAIT: {port} chassis handshake"
+    phase = re.search(r"(?:握手卡在|停在) ([A-Z_]+)", problem)
+    if phase:
+        return f"WAIT: {port} handshake {phase.group(1)}"
+    if "could not open port" in problem or "串口还没打开完成" in problem:
+        return f"WAIT: {port} serial port open failed"
+    if "无应答" in problem or "一条回包都没收到" in problem:
+        return f"WAIT: {port} chassis no reply"
+    if "串口读取失败" in problem or "串口写入" in problem:
+        return f"WAIT: {port} serial I/O failed"
+    if "select MODE before control" in problem:
+        return f"WAIT: {port} chassis mode lost"
+    if "control_owned_by_other_port" in problem:
+        return f"WAIT: {port} chassis owned by another port"
+    if problem.startswith("FAULT"):
+        return f"WAIT: {port} chassis fault"
+    return f"WAIT: {port} chassis protocol error"
+
+
+def port_candidates(configured):
+    """配置端口优先，其后是其它蓝牙 SPP 串口。
+
+    本机有两个蓝牙串口（COM6 传出、COM7 传入）。写死一个端口后，一旦 Windows
+    拒绝打开它（错误 121「信号灯超时时间已到」），自动重连只会对着同一个坏端口
+    反复 open，把蓝牙栈越搅越乱——上一局就这样卡了 200 多秒。
+    """
+    configured = (configured or "").strip().upper()
+    try:
+        others = [port for port in bluetooth_ports() if port.upper() != configured]
+    except Exception:                 # noqa: BLE001 - 列不出端口就当没有备选
+        others = []
+    return [configured] + others if configured else others
+
+
 def run(args, calib, drive):
     # Python 3.12 on this Windows host measures monotonic() in 15.6 ms ticks.
     # Share the finer clock across frame stamps, planning and serial deadlines.
     clock = time.perf_counter
-    policy = SweepPolicy(duration=DURATION)
+    duration = getattr(args, "duration", DURATION) or math.inf
+    policy = SweepPolicy(duration=duration)
     vision = task_vision(args, calib, detect_obstacles=args.obstacles, clock=clock)
     camera = vision.camera
+    stream_trace = deque(maxlen=400)
+    # 端口候选：配置端口优先，其后是其它蓝牙 SPP 端口。Windows 对某个端口返回
+    # 121（信号灯超时）时换下一个再试，而不是对着同一个坏端口反复 open。
+    candidates = port_candidates(drive.port) if drive else []
+    candidate_at = 0
+
     def make_link():
-        return ChassisLink(drive.port, layout=f"{drive.layout} 1 1 1 1", strict=True,
-                           require_full_pwm=True, stream_pipeline=True, renew_stream=True, clock=clock)
+        """下一次要连的端口：按候选列表轮换，配置端口排第一。"""
+        nonlocal candidate_at
+        port = candidates[candidate_at % len(candidates)] if candidates else drive.port
+        return ChassisLink(port, layout=f"{drive.layout} 1 1 1 1", strict=True,
+                           require_full_pwm=True, stream_pipeline=True, renew_stream=True, clock=clock,
+                           stream_trace=stream_trace)
 
     link = make_link() if drive else None
     link_connect_deadline = None
+    # 端口打不开时延长退避，继续使用配置中的底盘传出端口。
+    retry_gap = AUTO_RETRY_S
+
+    recorder = make_recorder(getattr(args, "record", None))
     started = None
     paused = False
     pause_reason = ""
@@ -686,6 +1040,7 @@ def run(args, calib, drive):
     paused_total = 0.0
     state = TaskState.WAITING
     state_note = "等待画面与底盘"
+    caps_notice_shown = False    # 本次会话是否已提示「握手跳过 CAPS」
     last_state = None
     snapshot_scene = [None]      # set_state 记录状态时需要最近一帧场景
 
@@ -702,7 +1057,9 @@ def run(args, calib, drive):
     policy_side = None
     last_scene = None
     stable = 0
+    jump_frames = 0            # 连续位姿跳变的帧数，见 POSE_JUMP_LIMIT
     last_notice = None
+    last_title = None
     queued_output = None
     queued_short = False
     last_short_frame = None
@@ -726,7 +1083,11 @@ def run(args, calib, drive):
             now = clock()
             vision_problem = vision.error or camera.error
             link_problem = link.error if link else None
-            if (link and not link.ready and not link_problem
+            # 原地重握手（看门狗停车后解锁）只有几十毫秒，不是链路故障：
+            # 不暂停、不重连、不把 ready 当假。这里只标记「这一帧别下发指令」。
+            # 用 `is True` 判断，避免测试里的 Mock 属性被当成真值。
+            link_rearming = bool(link and getattr(link, "rearming", False) is True)
+            if (link and not link.ready and not link_problem and not link_rearming and link.opening
                     and link_connect_deadline is not None and now >= link_connect_deadline):
                 link_problem = str(link.connection_timeout(link.connect_timeout_s))
             if link and link.ready:
@@ -746,12 +1107,22 @@ def run(args, calib, drive):
                 label = "waiting for selected home side"
             running = started is not None and not paused
             if running and valid and scene is not last_scene and pose_changed_too_fast(scene, last_scene):
-                valid = False
-                label = "pose jump or gap"
+                # 单帧位姿跳变（tag 偶发误识别、曝光抖动）不值得暂停：只丢这一帧，
+                # 继续用上一帧位姿，下一帧再判。连续 POSE_JUMP_LIMIT 帧都跳才停车。
+                # 2026-12-01 03:15 那局，一次单帧跳变触发暂停、随后蓝牙重连，
+                # 一次就吃掉 17.6 s（全程 20%）。
+                jump_frames += 1
+                if jump_frames >= POSE_JUMP_LIMIT:
+                    valid = False
+                    label = "pose jump or gap"
+                elif last_scene is not None:
+                    scene = last_scene         # 用上一帧继续，丢弃这一帧
+            else:
+                jump_frames = 0
             if valid and scene is not last_scene:
                 side = scene["home_side"]
                 if not running and policy_side != side:
-                    policy = SweepPolicy(duration=DURATION)
+                    policy = SweepPolicy(duration=duration)
                     policy_side = side
                 if not running and can_start(scene):
                     contiguous = fresh(last_scene, now)
@@ -773,8 +1144,9 @@ def run(args, calib, drive):
                 visual_detail = f"手机取流异常 · {camera.error}。正在自动重连。"
             else:
                 visual_detail = "" if valid else vision_wait_reason(label, scene)
+            visual_label = "WAIT: phone/camera" if vision_problem else label
             link_detail = (f"底盘 {link.port} 连接异常 · {link_problem.rstrip('。 ')}。" if link_problem
-                           else "等待底盘蓝牙握手。" if link and not link.ready else "")
+                           else "等待底盘握手。" if link and not link.ready else "")
             if running and (not valid or (link and (link_problem or not link.ready))):
                 if link:
                     link.stop()
@@ -801,16 +1173,34 @@ def run(args, calib, drive):
             # ——暂停后蓝牙才掉线、或握手还没完成就超时，同样要自己重连。
             if (link and link_problem is not None and retry_at is None
                     and retries < AUTO_RETRIES):
-                retry_at = now + AUTO_RETRY_S
+                retry_at = now + retry_gap
             if (link_problem and link and retry_at is not None and now >= retry_at
                     and retries < AUTO_RETRIES):
                 retry_at = None
                 retries += 1
+                open_failed = ("could not open port" in link_problem
+                               or "串口还没打开完成" in link_problem)
+                # 写超时也按「端口层面不可用」处理：蓝牙串口能打开但写不进去，
+                # 说明这个 COM 口背后没有可用设备（典型是空占位端口），
+                # 换端口比对着它反复写更有意义，退避同样翻倍。
+                write_failed = "Write timeout" in link_problem or "串口写入" in link_problem
+                retry_gap = (min(RETRY_BACKOFF_MAX_S, retry_gap * 2)
+                             if open_failed or write_failed else AUTO_RETRY_S)
                 print(f"自动重连底盘 {link.port}（第 {retries}/{AUTO_RETRIES} 次）…", flush=True)
                 diagnostics.add(now, f"自动重连底盘（第 {retries}/{AUTO_RETRIES} 次）",
                                 scene, detail=link_problem)
                 link.close()
+                previous = link.port
+                if (open_failed or write_failed) and len(candidates) > 1:
+                    # 端口层面不可用才换：错误 121 是 Windows 蓝牙栈拒绝这个
+                    # COM 口，写超时是端口背后没有可用设备（空占位端口）。
+                    # 两种情况重开同一个都没意义。
+                    candidate_at += 1
                 link = make_link()
+                if link.port != previous and (open_failed or write_failed):
+                    print(f"端口 {previous} 不可用，改试 {link.port}", flush=True)
+                    diagnostics.add(now, f"换端口重连 {link.port}", scene,
+                                    detail=f"原端口 {previous}：{link_problem}")
                 link.start()
                 link_connect_deadline = clock() + link.connect_timeout_s
             if link_problem and link and retries >= AUTO_RETRIES:
@@ -818,7 +1208,9 @@ def run(args, calib, drive):
             if not valid:
                 stable = 0
             usable = valid and now - scene["stamp"] < MAX_AGE - STREAM_RESERVE
-            ready = usable and stable >= STABLE_FRAMES and (link is None or not link_problem and link.ready and not link.busy)
+            ready = usable and stable >= STABLE_FRAMES and (
+                link is None or not link_problem and link.ready and not link.busy
+                and not link_rearming)
             # 比赛期间无人干预：暂停后条件自行恢复就自己继续，不再等人工按空格。
             # auto_resumes 防止「恢复→再掉→再恢复」无限抖动；连跑满 3 秒才清零。
             if running and started is not None and now - resumed_at > 3.:
@@ -830,7 +1222,7 @@ def run(args, calib, drive):
             if paused and not exhausted:
                 if resume_at is None:
                     resume_at = now + AUTO_RESUME_DELAY_S
-                if ready and now >= resume_at and started + DURATION > now:
+                if ready and now >= resume_at and started + duration > now:
                     resume_at = None
                     paused = False
                     auto_resumes += 1
@@ -840,7 +1232,7 @@ def run(args, calib, drive):
                     lost = now - paused_at
                     paused_total += lost
                     message = (f"自动恢复（第 {auto_resumes}/{AUTO_RETRIES} 次）· 沿用 "
-                               f"{policy.stage} 阶段，按当前位姿重新选路，继续原 90 秒计时")
+                               f"{policy.stage} 阶段，按当前位姿重新选路，原计时继续")
                     print(f"{message}。本次暂停 {lost:.2f} s"
                           f"（估算下限 {PAUSE_COST_S:.2f} s），累计暂停 {paused_total:.1f} s", flush=True)
                     diagnostics.add(now, message, scene, rejected=vision.rejected_label,
@@ -858,12 +1250,13 @@ def run(args, calib, drive):
                 diagnostics.add(now, message, scene, rejected=vision.rejected_label)
             command = None
             motion_label = ""
-            if started is not None and now >= started + DURATION:
-                # 90 秒到点：显式进入 FINISHED，主动停车并有界等待回执，
+            if started is not None and math.isfinite(duration) and now >= started + duration:
+                # 到点：显式进入 FINISHED，主动停车并有界等待回执，
                 # 不能只靠 finally 里 close() 写一句 STOP（链路已断时看不出是谁停的）。
-                set_state(TaskState.FINISHED, "90 秒到时", scene)
-                message = (f"90 秒到时，停车 · 暂停 {pause_count} 次、累计停驶 {paused_total:.1f} s"
-                           f"（占 {100 * paused_total / DURATION:.0f}%），"
+                set_state(TaskState.FINISHED, f"{duration:.0f} 秒到时", scene)
+                message = (f"{duration:.0f} 秒到时，停车 · 暂停 {pause_count} 次、"
+                           f"累计停驶 {paused_total:.1f} s"
+                           f"（占 {100 * paused_total / duration:.0f}%），"
                            f"每次估算下限 {PAUSE_COST_S:.2f} s")
                 print(message, flush=True)
                 diagnostics.add(now, message, scene,
@@ -871,10 +1264,19 @@ def run(args, calib, drive):
                 if link:
                     verdict = stop_link(link, clock,
                                         timeout_s=min(FINISH_STOP_TIMEOUT_S,
-                                                      max(0.2, DURATION)))
-                    diagnostics.add(clock(), f"90 秒收尾 · {verdict}", scene)
-                    print(f"90 秒收尾 · {verdict}", flush=True)
+                                                      max(0.2, duration)))
+                    diagnostics.add(clock(), f"收尾 · {verdict}", scene)
+                    print(f"收尾 · {verdict}", flush=True)
                 return 0
+            if link and link.ready and not link_problem and link.caps_from_cache:
+                # 只提示一次：握手走缓存（跳过 CAPS 大回包），现场据此判断
+                # 蓝牙是否还需要那条最容易丢的突发回包。
+                if not caps_notice_shown:
+                    caps_notice_shown = True
+                    print(f"{link.port} 握手已跳过 CAPS 大回包（用缓存能力）。"
+                          f"若仍频繁断连，问题不在 CAPS 突发。", flush=True)
+                    diagnostics.add(now, "握手跳过 CAPS（缓存）", scene,
+                                    detail=f"caps_cache=hit port={link.port}")
             if not running:
                 if ready:
                     side = scene["home_side"].upper()
@@ -882,8 +1284,8 @@ def run(args, calib, drive):
                     label = f"{'READY' if link else 'PREVIEW'} | {side} home | {action}"
                     set_state(TaskState.READY, "条件齐备，等空格", scene)
                 elif link_problem:
-                    label = ("Bluetooth unavailable | auto retry" if retries < AUTO_RETRIES
-                             and retry_at is not None else "Bluetooth unavailable | R reconnect")
+                    retry_hint = "auto retry" if retries < AUTO_RETRIES and retry_at is not None else "R reconnect"
+                    label = f"{chassis_wait_label(link.port, link_problem)} | {retry_hint}"
                     set_state(TaskState.WAITING, f"底盘异常：{link_problem}", scene)
                 elif valid:
                     if not usable:
@@ -893,7 +1295,7 @@ def run(args, calib, drive):
                     elif stable < STABLE_FRAMES:
                         label = f"waiting for stable ID {TAG_ID}"
                     else:
-                        label = "waiting for Bluetooth"
+                        label = chassis_wait_label(link.port, None) if link else "waiting to start"
                     set_state(TaskState.WAITING, label, scene)
                 else:
                     set_state(TaskState.WAITING, label or "等待画面", scene)
@@ -905,9 +1307,7 @@ def run(args, calib, drive):
                     horizon = SHORT_HORIZON_S if short else MOTION_HORIZON_S
                     latest = vision.display_latest[0]
                     after_plan = clock()
-                    end = min(scene["stamp"] + MAX_AGE, started + DURATION)
-                    if short:
-                        end = min(end, after_plan + SHORT_LEASE_S + STREAM_SEND_MARGIN_S)
+                    end = motion_deadline(scene, after_plan, started, duration, short=short)
                     active_outputs = set(link.stream_outputs)
                     if queued_output is not None:
                         active_outputs.add(queued_output)
@@ -931,13 +1331,29 @@ def run(args, calib, drive):
                         else:
                             motion_label = " | HOLD: motion safety"
                         if active_outputs:
-                            link.stop()
+                            # 策略周期性重判的 HOLD：已经停稳时不必重复发 STOP。
+                            # 这里允许去重，是因为车本来就该停；键盘松键、
+                            # 暂停、收尾那些一次性停车仍走默认（必须真发）。
+                            link.stop(dedupe=True)
                             queued_output = None
                             queued_short = False
                     elif vision.display_latest[0] is not scene:
                         motion_label = " | WAIT: new scene"
-                    elif short and scene["stamp"] == last_short_frame:
-                        # A short drive can only continue when a new frame confirms clearance.
+                    elif (short and scene["stamp"] == last_short_frame
+                          and after_plan - scene["stamp"] > SHORT_REUSE_AGE_S):
+                        # 短驱动（贴墙、微调、接近航点）要求「有新画面确认净空」。
+                        #
+                        # 旧实现要求**必须是全新帧**（stamp 严格变化），而实测
+                        # `frame_age_ms` 平均 172 ms、20% 超过 200 ms，画面根本
+                        # 跟不上：一局 52 次 `short drive needs new frame`，
+                        # 每次都要么空等、要么被策略判 HOLD 发 STOP，形成
+                        # 「停一下、动一下」的抖动（45 条 STOP / 34 次紧跟 STREAM），
+                        # 把蓝牙往返量抬高三成以上，最终断连。
+                        #
+                        # 现在只在**画面确实太旧**（超过 `SHORT_REUSE_AGE_S`）时才等
+                        # 新帧；同一帧还够新就允许继续用它确认。净空判据本身没有
+                        # 放宽（仍是 `motion_safe` 全查），只是不再要求每 150 ms
+                        # 必须换帧——那在 172 ms 的平均延迟下根本做不到。
                         motion_label = " | WAIT: short drive needs new frame"
                     else:
                         try:
@@ -968,11 +1384,15 @@ def run(args, calib, drive):
                 notice = f"{'自主任务' if link else '策略预览'}运行中 · {policy.reason or policy.phase}"
                 if policy.complete:
                     notice = (f"{'自主任务' if link else '策略预览'}· 己方红块已清完，"
-                              f"停止清扫，等待 90 秒计时结束（Q / Esc 可提前结束）")
+                              f"停止清扫（Q / Esc 结束）")
                 elif motion_label == " | HOLD: motion safety":
-                    notice += " · 净空检查拦截了运动指令。"
+                    cargo = policy.blocked_by_cargo(estimate_motion(duty)) if duty else ''
+                    notice += (f" · {cargo}，本帧按住不发。" if cargo
+                               else " · 净空检查拦截了运动指令。")
                 elif motion_label == " | HOLD: invalid target":
                     notice += " · 策略指令越界，本帧按住不发，下一帧重新规划。"
+                elif getattr(policy, "carrying", False):
+                    notice += f" · {policy.carry_reason or '车底储存腔内有物块'}（场地中间禁止垂直分界线倒车）"
             elif ready:
                 if paused:
                     readiness = "画面和底盘已就绪" if link else "画面已就绪"
@@ -998,10 +1418,14 @@ def run(args, calib, drive):
                 notice = f"{prefix} · {' '.join(waiting_on)}"
             diagnostics.add(clock(), status, scene, command=command, rejected=vision.rejected_label,
                             detail=" ".join(part for part in (visual_detail, link_detail) if part))
-            if notice != last_notice:
-                print(notice, flush=True)
-                show_status_title(WINDOW, f"清扫机器人 | {notice}")
+            title = window_title(link, state, policy=policy if running else None, paused=paused,
+                                 phase=policy.phase if running else '')
+            if notice != last_notice or title != last_title:
+                if notice != last_notice:
+                    print(notice, flush=True)
+                show_status_title(WINDOW, title)
                 last_notice = notice
+                last_title = title
             display = cv2.resize(frame, (720, 720), interpolation=cv2.INTER_AREA)
             if valid:
                 # 画布覆盖「场地 + 两侧边距」，比例必须按整个画布算，否则路线和
@@ -1013,16 +1437,23 @@ def run(args, calib, drive):
                 direction = -1 if scene["home_side"] == "yellow" else 1
                 if running and policy.route is not None:
                     def route_pixel(point):
-                        x, y = point
-                        return (round(origin + direction * (x + .6) * scale),
-                                round(origin + (.6 - direction * (y + scene["seam_bias"])) * scale))
+                        return field_to_display(point, scene, origin, scale)
 
-                    previous = route_pixel(scene["robot"][:2])
-                    for leg in policy.route.legs[policy.leg_index:]:
-                        goal = route_pixel(leg.point)
-                        color = (40, 190, 255) if leg.mode == 'push' else (230, 220, 30)
-                        cv2.line(display, previous, goal, color, 2)
-                        previous = goal
+                    horizon = None
+                    # 绿圈只跟「真的递出去的那条指令」走：被 HOLD 住的帧不画，
+                    # 否则会误以为车正按这个方向移动。
+                    motion = duty if link is None else queued_output
+                    if motion and any(motion):
+                        vx, vy, wz = estimate_motion(motion)
+                        step = SHORT_HORIZON_S if policy.short_motion else MOTION_HORIZON_S
+                        dx, dy = world(vx * step, vy * step, scene["robot"][2])
+                        horizon = (scene["robot"][0] + dx, scene["robot"][1] + dy,
+                                   scene["robot"][2] + wz * step)
+                    try:
+                        draw_route(display, policy.route, policy.leg_index, scene["robot"],
+                                   route_pixel, horizon=horizon, radius=.085 * scale)
+                    except Exception:      # noqa: BLE001 - 画路线出错不影响控制
+                        pass
                 # 车体通常斜着停，轴对齐框会明显偏离轮廓。只画贴合轮廓的旋转矩形，
                 # 不要叠加轴对齐框——两者同色同时画会看成「框还是正的」。
                 # x/y 在 observe 里都乘过 direction，因此两个方向都要乘回 direction，
@@ -1038,12 +1469,12 @@ def run(args, calib, drive):
                                          (2 * half_long * scale, 2 * half_short * scale), deg))
                     cv2.polylines(display, [np.int32(box)], True, (255, 100, 0), 2)
             cv2.rectangle(display, (0, 0), (720, 34), (20, 20, 20), -1)
-            header = "WAIT: camera/vision issue (see title)" if vision_problem and not link_problem else label
+            header = visual_label if vision_problem and not link_problem else label
             cv2.putText(display, header, (8, 23), cv2.FONT_HERSHEY_SIMPLEX, .56, (240, 240, 240), 1)
             # Keep the detected objects visible while the action waits for its prerequisites.
             if not valid or link_problem:
                 cv2.rectangle(display, (0, 34), (720, 74), (0, 0, 140), -1)
-                note = ("WAIT: phone/camera" if vision_problem else vision.rejected_label or label)
+                note = visual_label if not valid else "vision ready"
                 visible = scene or {}
                 tags = ",".join(map(str, visible.get("tag_ids", ()))) or "-"
                 message = (f"{note[:42]} | field {'yes' if visible.get('field_visible') else '-'}"
@@ -1051,6 +1482,11 @@ def run(args, calib, drive):
                 cv2.putText(display, message, (8, 60), cv2.FONT_HERSHEY_SIMPLEX,
                             .52, (255, 255, 255), 1)
             cv2.imshow(WINDOW, display)
+            # 录帧：把带路线叠加的完整画面按节流存盘，便于事后（或由开发方）
+            # 回看「当时画面到底长什么样、路线为什么那样选」。只写文件，不改任何
+            # 决策，也不额外取流，所以不会和任务抢相机。
+            if recorder is not None:
+                recorder(now, display, scene, policy, label, motion_label)
             key = cv2.waitKey(1) & 0xff
             if key in (27, ord("q"), ord("Q")) or cv2.getWindowProperty(WINDOW, cv2.WND_PROP_VISIBLE) < 1:
                 diagnostics.add(clock(), "用户退出", scene)
@@ -1058,9 +1494,16 @@ def run(args, calib, drive):
             if link_problem and key in (ord("r"), ord("R")):
                 print(f"正在重新连接底盘 {link.port}。握手成功后仍需等待稳定画面。", flush=True)
                 link.close()
+                previous = link.port
+                if len(candidates) > 1 and ("could not open port" in link_problem
+                                            or "串口还没打开完成" in link_problem):
+                    candidate_at += 1        # 手动重连同样换端口，不重开坏端口
                 link = make_link()
+                if link.port != previous:
+                    print(f"手动重连改试 {link.port}（原端口 {previous}）", flush=True)
                 link.start()
                 link_connect_deadline = clock() + link.connect_timeout_s
+                retry_at, retries, retry_gap = None, 0, AUTO_RETRY_S
             if started is None and key in (ord("b"), ord("B"), ord("y"), ord("Y")):
                 vision.home_side = "blue" if key in (ord("b"), ord("B")) else "yellow"
                 stable = 0
@@ -1087,10 +1530,11 @@ def run(args, calib, drive):
                         lost = now - paused_at
                         paused_total += lost
                         message = (f"{mode}手动恢复 · 沿用 {policy.stage} 阶段，按当前位姿重新选路，"
-                                   f"继续原 90 秒计时。本次暂停 {lost:.2f} s，"
+                                   f"原计时继续。本次暂停 {lost:.2f} s，"
                                    f"累计暂停 {paused_total:.1f} s（共 {pause_count} 次）")
                     else:
-                        message = f"{mode}开始，己方为{color}，90 秒计时"
+                        limit = (f"，{duration:.0f} 秒计时" if math.isfinite(duration) else "，不限时")
+                        message = f"{mode}开始，己方为{color}{limit}"
                     set_state(TaskState.STARTING, "已获准出发，等新帧递出指令", scene)
                 else:
                     reason = "启动条件在按键后发生变化，等待稳定新画面及底盘就绪。" if ready else notice
@@ -1122,7 +1566,9 @@ def run(args, calib, drive):
         if vision.thread.is_alive():
             vision.thread.join(timeout=1.)
         cv2.destroyAllWindows()
-        diagnostics.save(link.stream_trace if link else ())
+        if recorder is not None:
+            recorder.close()
+        diagnostics.save(tuple(stream_trace))
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1150,6 +1596,12 @@ def build_parser() -> argparse.ArgumentParser:
                         default=HERE / "models" / "red_block.onnx")
     parser.add_argument("--onnx-device", choices=("auto", "gpu", "cpu"), default="auto",
                         help="ONNX 推理后端；auto 有 CUDA 就用 GPU")
+    parser.add_argument("--duration", type=float, default=0.,
+                        help="比赛限时秒数；0 表示不限时（默认，按 Q / Esc 手动结束）")
+    parser.add_argument("--record", type=Path, default=None,
+                        help="把带路线叠加的画面按 0.4 s 一帧存成 jpg（默认关闭）；"
+                             "传目录则在其下建 frames/，同时写 index.json 记录每帧的"
+                             "阶段、路线、载物估计等，便于事后回看")
     return parser
 
 

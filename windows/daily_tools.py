@@ -27,6 +27,7 @@ ACTIONS = {
     '12': ('task-preview', '预览自主清扫策略（不接底盘）'),
     '13': ('keyboard', '键盘遥控小车'),
     '14': ('obstacles', '切换障碍（对方车体）检测开关'),
+    '15': ('bluetooth-probe', '蓝牙握手静止探针（不驱动电机）'),
 }
 
 
@@ -102,6 +103,8 @@ def command(action, *, batch='no_robot'):
     if action == 'keyboard':
         return [python, '-u', str(ROOT/'windows/keyboard_drive.py'), '--camera',
                 '--scrcpy-dir', str(SCRCPY), '--rotate', '90']
+    if action == 'bluetooth-probe':
+        return [python, '-u', str(ROOT/'windows/probe_bluetooth.py')]
     if action == 'results':
         folder = ('field_no_robot_20261103/optimized_v2' if batch == 'no_robot'
                   else 'field_photos_20261103/regression_v2')
@@ -152,6 +155,9 @@ def launch(action, *, batch=None, dry_run=False):
         print('将打开轮速标定窗口。选择连接后，确认四轮架空才可开始标定。')
     if action == 'keyboard':
         print('正在打开直接 PWM 遥控。蓝牙和手机检测分别连接，蓝牙就绪后可操作。')
+    if action == 'bluetooth-probe':
+        print('车保持静止、只上电；探针只握手和发心跳，不下发运动指令。')
+        print('先跑完整 CAPS、再跑缓存握手，两条结果一起看才能分清是 CAPS 突发还是连接层。')
     sys.stdout.flush()
     status = subprocess.run(args, cwd=ROOT).returncode
     if status not in (0, 130):

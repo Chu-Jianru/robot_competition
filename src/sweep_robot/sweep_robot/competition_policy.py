@@ -562,7 +562,18 @@ class CompetitionPolicy:
             self.abort(now,'横穿空档等待超时，重新选择车道')
         return True
 
-    def safe(self, cmd, now, escape_push=False, *, check_obstacles=True, check_blocks=True):
+    def safe(self, cmd, now, escape_push=False, *, check_obstacles=True, check_blocks=True,
+             horizon=None, check_bounds=True):
+        """预测未来一段时间内的碰撞与越界。
+
+        `horizon` 默认按速度估（`max(0.16, 速度/1.3 + 0.10)`）；Windows 侧
+        需要按「这一条指令真正能走多远」来判，可以传进来。不传时行为不变。
+
+        `check_bounds` 控制这里自带的**轴对齐车心框**（±0.515 / −0.548…0.505）。
+        它是粗略近似：在某些朝向下比真实车身宽、在另一些朝向下又更严。子类若已用
+        精确轮廓（`sweep_policy.wall_violation`）判过边界，应传 False，否则会
+        出现「轮廓说没问题、车心框说越界」，贴墙时把合法指令全部拦下。
+        """
         if self.pose is None: return False
         x, y, yaw = self.pose
         vx, vy, wz = cmd
@@ -571,7 +582,8 @@ class CompetitionPolicy:
         push_mode=self.phase=='push' or getattr(self,'row_front_contact',False) or ((self.phase=='evade' or escape_push) and abs(wrap(yaw-NORTH))<.14)
         pushing = push_mode and vx > 1e-5 and abs(vy) <= max(0.003, 0.4 * vx) and abs(wz) < 0.25
         dumping=vx<-.05 and abs(vy)<=.4*abs(vx) and abs(wz)<.25
-        horizon = max(0.16, math.hypot(vx, vy) / 1.3 + 0.10)
+        if horizon is None:
+            horizon = max(0.16, math.hypot(vx, vy) / 1.3 + 0.10)
         obstacles = self.forecast_obstacles() if check_obstacles else ()
         blocks = self.blocks if check_blocks else ()
         for t in (0.05, horizon / 2, horizon):
@@ -580,7 +592,7 @@ class CompetitionPolicy:
             # 朝东扫排时，车尾短于侧向导板，允许从西侧空隙进入。
             # 此扩展仅用于已对正的扫排任务；北向通行仍保持原边界。
             west=-.553 if getattr(self,'row_active',False) and abs(wrap(yaw))<.12 else -.515
-            if not (west <= px <= 0.515 and -0.548 <= py <= 0.505):
+            if check_bounds and not (west <= px <= 0.515 and -0.548 <= py <= 0.505):
                 # 标记在车顶，出发贴墙时有少量视差；只允许向场内离墙。
                 old_violation = max(0, west-x,x-.515) + max(0, -0.548 - y, y - 0.505)
                 violation = max(0, west-px,px-.515) + max(0, -0.548 - py, py - 0.505)

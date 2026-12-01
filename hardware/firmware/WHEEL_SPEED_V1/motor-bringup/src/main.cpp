@@ -108,7 +108,8 @@ bool running = false;
 bool holdMotion = false;
 bool manualMotion = false;
 bool streamMotion = false;
-bool streamLocked = false;
+enum class StreamLock { None, Watchdog, ExternalStop };
+StreamLock streamLock = StreamLock::None;
 int streamWheels[4] = {};
 bool holdReleased = false;
 int32_t holdAxes[3] = {};
@@ -125,6 +126,7 @@ struct CommandLine {
 CommandLine usbLine, bluetoothLine;
 uint32_t observedBluetoothEpoch = 0;
 uint32_t ownerContactAt = 0;
+uint32_t bluetoothOwnerTimeouts = 0;
 
 portMUX_TYPE encoderMux = portMUX_INITIALIZER_UNLOCKED;
 struct EncoderState { int32_t count; uint32_t invalid; uint8_t previous; };
@@ -471,7 +473,7 @@ void serviceDeadline(uint32_t now) {
   const char* reason = nullptr;
   if (static_cast<uint32_t>(now - startedAt) >= durationMs) {
     if (streamMotion) {
-      streamLocked = true;
+      streamLock = StreamLock::Watchdog;
       reason = "STOPPED stream_timeout";
     } else {
       reason = manualMotion ? "STOPPED manual_timeout" : "STOPPED timer";
@@ -480,9 +482,10 @@ void serviceDeadline(uint32_t now) {
     reason = "STOPPED link_timeout";
   }
   if (reason != nullptr) {
+    const bool reportEncoder = !streamMotion || replyPort != ControlPort::Bluetooth;
     stopMotor(now);
     reply.println(reason);
-    printEncoder();
+    if (reportEncoder) printEncoder();
   }
 }
 
@@ -513,7 +516,7 @@ void selectMode(RuntimeMode mode, uint32_t now) {
   // Always disable physical output before rotating the simulation session.
   stopMotor(now);
   clearFault();  // 切换模式同样解除闭锁，与设计 §5.6 一致。
-  streamLocked = false;
+  streamLock = StreamLock::None;
   telemEnabled = false;  // 模式切换后必须由新会话重新开启遥测。
   runtimeMode = mode;
   layoutConfigured = false;  // 重连/切换后必须重新确认轮位，不自动复用上一位操作者的设置。
@@ -757,9 +760,13 @@ void handleStream(const char* text, uint32_t now, bool wheelSpeed = false) {
     reply.println("ERROR stream output must be nonzero and within limit");
     return;
   }
-  if (!layoutConfigured || faultLatched || streamLocked ||
+  if (!layoutConfigured || faultLatched || streamLock == StreamLock::ExternalStop ||
       (running && (!streamMotion || closedLoopActive != wheelSpeed))) {
     reply.println("ERROR stream unavailable; check mode, layout and stopped state");
+    return;
+  }
+  if (streamLock == StreamLock::Watchdog) {
+    reply.println("ERROR stream watchdog locked; select MODE CHASSIS");
     return;
   }
   if (wheelSpeed) {
@@ -993,19 +1000,38 @@ void handleCommand(char* line, uint32_t now) {
     reply.printf("UNIFIED_ROBOT 1 mode=%s\r\n", modeName());
     return;
   }
+  if (strcmp(line, "LINK?") == 0) {
+    portENTER_CRITICAL(&bluetoothMux);
+    const BluetoothTxStats tx = bluetoothTxStats;
+    const BluetoothState state{bluetoothEpoch, bluetoothHandle, bluetoothConnected, bluetoothTxFailed};
+    portEXIT_CRITICAL(&bluetoothMux);
+    const char* owner = controlOwner == ControlPort::Bluetooth ? "BT" :
+                        controlOwner == ControlPort::Usb ? "USB" : "NONE";
+    reply.printf("LINK OWNER=%s BT=%d EPOCH=%lu TX_FAILED=%d WRITE_ERRORS=%lu LAST_WRITE_ERROR=%d "
+                 "QUEUE_FAILURES=%lu OWNER_TIMEOUTS=%lu\r\n", owner, state.connected,
+                 static_cast<unsigned long>(state.epoch), state.txFailed,
+                 static_cast<unsigned long>(tx.writeErrors), tx.lastWriteError,
+                 static_cast<unsigned long>(tx.queueFailures), static_cast<unsigned long>(bluetoothOwnerTimeouts));
+    return;
+  }
   if (strcmp(line, "CAPS") == 0) {
-    reply.println("CAPS MOTORS=ABCD PINS=FOUR_V2");
-    reply.println("FIRMWARE VERSION=V3");
-    reply.printf("CHASSIS_HOLD LEASE_MS=%lu\r\n", static_cast<unsigned long>(kHoldTimeoutMs));
-    reply.printf("CHASSIS_HOLD_RELEASE GUARD_MS=%lu\r\n", static_cast<unsigned long>(kHoldReleaseGuardMs));
-    reply.printf("CHASSIS_MANUAL LEASE_MS=%lu\r\n", static_cast<unsigned long>(kHoldTimeoutMs));
-    reply.printf("CHASSIS_STREAM LEASE_MS=%lu\r\n", static_cast<unsigned long>(kStreamLeaseMs));
-    reply.printf("CHASSIS_PWM_STREAM MAX_DUTY=%d\r\n", kStreamMaxOutput);
-    reply.printf("CHASSIS_SPEED_STREAM LEASE_MS=%lu\r\n", static_cast<unsigned long>(kStreamLeaseMs));
-    reply.printf("CHASSIS_SPEED_PWM_MAX=%d\r\n", kSpeedStreamMaxDuty);
-    reply.println("CHASSIS_CAPS API=MECANUM_V2 MIX=X UNITS=PERCENT FORWARD=UNIFIED");
-    reply.println("CHASSIS_CAPS2 API=WHEEL_SPEED_V1 CLOSED=1 CAL=1 TELEM=1 PID=MILLI");
-    reply.printf("LINK_CAPS USB=1 BT=%s OWNER=EXCLUSIVE NAME=PushRobot-ESP32\r\n", bluetoothReady ? "SPP" : "OFF");
+    // Bundle lines into two writes to keep a single CAPS reply from filling the SPP queue.
+    reply.printf("CAPS MOTORS=ABCD PINS=FOUR_V2\r\n"
+                 "FIRMWARE VERSION=V3\r\n"
+                 "CHASSIS_HOLD LEASE_MS=%lu\r\n"
+                 "CHASSIS_HOLD_RELEASE GUARD_MS=%lu\r\n"
+                 "CHASSIS_MANUAL LEASE_MS=%lu\r\n"
+                 "CHASSIS_STREAM LEASE_MS=%lu\r\n"
+                 "CHASSIS_PWM_STREAM MAX_DUTY=%d\r\n",
+                 static_cast<unsigned long>(kHoldTimeoutMs), static_cast<unsigned long>(kHoldReleaseGuardMs),
+                 static_cast<unsigned long>(kHoldTimeoutMs), static_cast<unsigned long>(kStreamLeaseMs),
+                 kStreamMaxOutput);
+    reply.printf("CHASSIS_SPEED_STREAM LEASE_MS=%lu\r\n"
+                 "CHASSIS_SPEED_PWM_MAX=%d\r\n"
+                 "CHASSIS_CAPS API=MECANUM_V2 MIX=X UNITS=PERCENT FORWARD=UNIFIED\r\n"
+                 "CHASSIS_CAPS2 API=WHEEL_SPEED_V1 CLOSED=1 CAL=1 TELEM=1 PID=MILLI\r\n"
+                 "LINK_CAPS USB=1 BT=%s OWNER=EXCLUSIVE NAME=PushRobot-ESP32\r\n",
+                 static_cast<unsigned long>(kStreamLeaseMs), kSpeedStreamMaxDuty, bluetoothReady ? "SPP" : "OFF");
     return;
   }
   if (strcmp(line, "POLARITY") == 0) {
@@ -1358,7 +1384,7 @@ void dispatchCommand(char* line, ControlPort source, uint32_t now) {
   const ControlPort previousReply = replyPort;
   replyPort = source;
   const bool identity = strcmp(line, "WHO") == 0 || strcmp(line, "CAPS") == 0 ||
-                        strcmp(line, "HELP") == 0 || strcmp(line, "POLARITY") == 0;
+                        strcmp(line, "HELP") == 0 || strcmp(line, "POLARITY") == 0 || strcmp(line, "LINK?") == 0;
   const bool stop = strcmp(line, "STOP") == 0;
   const bool mode = strcmp(line, "MODE DRY_RUN") == 0 ||
                     strcmp(line, "MODE MOTOR_A_TEST") == 0 || strcmp(line, "MODE CHASSIS") == 0;
@@ -1370,7 +1396,7 @@ void dispatchCommand(char* line, ControlPort source, uint32_t now) {
     reply.println("ERROR select MODE before control");
   } else {
     if (mode) controlOwner = source;
-    if (stop && controlOwner != ControlPort::None && controlOwner != source) streamLocked = true;
+    if (stop && controlOwner != ControlPort::None && controlOwner != source) streamLock = StreamLock::ExternalStop;
     if (controlOwner == source && (mode || strcmp(line, "PING") == 0 || strcmp(line, "STATUS") == 0))
       ownerContactAt = now;
     handleCommand(line, now);
@@ -1407,18 +1433,29 @@ void revokeControl(uint32_t now, const char* reason) {
 }
 
 void serviceConnections(uint32_t now) {
+  static bool bluetoothDisconnectRequested = false;
+  static uint32_t lastBluetoothDisconnectAttempt = 0;
   const BluetoothState state = bluetoothState();
   if (state.epoch != observedBluetoothEpoch) {
     observedBluetoothEpoch = state.epoch;
+    bluetoothDisconnectRequested = false;
+    lastBluetoothDisconnectAttempt = now - 250;
     bluetoothLine = CommandLine{};
     if (controlOwner == ControlPort::Bluetooth) revokeControl(now, "STOPPED bluetooth_disconnect");
     if (bluetoothReady)
       for (int i = 0; i < 1024 && SerialBT.available() > 0; ++i) SerialBT.read();
   }
-  if (controlOwner == ControlPort::Bluetooth && state.txFailed) {
-    revokeControl(now, "STOPPED bluetooth_tx_failed");
+  if (state.connected && state.txFailed) {
+    if (controlOwner == ControlPort::Bluetooth) revokeControl(now, "STOPPED bluetooth_tx_failed");
+    // The failed session no longer processes commands. Close its RFCOMM handle
+    // so Windows can open a new session. The ESP-IDF call posts a request.
+    if (!bluetoothDisconnectRequested && now - lastBluetoothDisconnectAttempt >= 250) {
+      lastBluetoothDisconnectAttempt = now;
+      bluetoothDisconnectRequested = esp_spp_disconnect(state.handle) == ESP_OK;
+    }
   }
   if (controlOwner != ControlPort::None && static_cast<uint32_t>(now-ownerContactAt) >= kLinkTimeoutMs) {
+    if (controlOwner == ControlPort::Bluetooth) ++bluetoothOwnerTimeouts;
     revokeControl(now, "STOPPED link_timeout");
   }
 }

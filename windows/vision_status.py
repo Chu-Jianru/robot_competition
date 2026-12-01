@@ -1,5 +1,7 @@
 """User-facing explanations for live vision observations."""
 
+import sys
+
 
 WAIT_REASONS = {
     "vision stale": "画面已过期，等待实时新帧。",
@@ -22,6 +24,11 @@ TAG_REASONS = {
     "tag detector unavailable": "Tag 检测器出错，场地和红块识别继续。",
 }
 
+# OpenCV 的 Win32 HighGUI 用 ANSI 接口设置标题，中文会变成 GBK 乱码；
+# 这里按窗口名找到 HWND 后走 SetWindowTextW。句柄按窗口名缓存，
+# 首次调用时标题还是创建时的 ASCII 名字，之后标题已经变了只能靠缓存。
+_HANDLES = {}
+
 
 def vision_wait_reason(label, scene=None):
     if not label or label == "vision ready":
@@ -40,10 +47,43 @@ def vision_wait_reason(label, scene=None):
     return reason
 
 
+def _native_handle(window):
+    """Return the cached Win32 HWND of a HighGUI window, or None."""
+    if sys.platform != "win32":
+        return None
+    handle = _HANDLES.get(window)
+    try:
+        import ctypes
+
+        user32 = ctypes.windll.user32
+        if handle and user32.IsWindow(handle):
+            return handle
+        handle = user32.FindWindowW(None, window) or None
+    except Exception:                 # noqa: BLE001 - 没有 Win32 或窗口尚未创建
+        return None
+    if handle:
+        _HANDLES[window] = handle
+    return handle
+
+
+def _set_native_title(handle, message):
+    """Set an HWND title through the wide-character API."""
+    import ctypes
+
+    ctypes.windll.user32.SetWindowTextW(handle, message)
+
+
 def show_status_title(window, message):
-    """Use the native title for Unicode status; some HighGUI backends lack it."""
+    """用 Unicode 接口设置窗口标题，避免中文经过 ANSI 代码页变成乱码。"""
     import cv2
 
+    handle = _native_handle(window)
+    if handle:
+        try:
+            _set_native_title(handle, message)
+            return
+        except Exception:             # noqa: BLE001 - 退回 OpenCV 设置标题
+            _HANDLES.pop(window, None)
     try:
         cv2.setWindowTitle(window, message)
     except cv2.error:
