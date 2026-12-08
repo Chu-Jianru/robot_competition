@@ -246,4 +246,51 @@ int main() {
   expectWheels(streamMaxDuty);  // This target needs more than the previous 40% PWM.
   command("STOP", 37666); stopped();
   std::cout << "PASS: X kinematics, scaling, remap/polarity, mode/layout gates, four-wheel PWM, strict parsing, busy/cooldown, zero STOP, timers/wrap/watchdog, DRY_RUN isolation\n";
+
+  // ---- 回归：开环（MECANUM_STREAM）也必须测速，TLM 不能全零 ----
+  // 比赛跑的就是开环，serviceControl() 在 closedLoopActive=false 时原本直接返回，
+  // measuredSpeed 永远为 0 —— 主机因此拿不到任何轮速，做不了打滑/空转检测。
+  {
+    calibrationData.valid = true;
+    calibrationData.vmax = 5000.0f;
+    for (int i = 0; i < 4; ++i) calibrationData.wheel[i].sign = 1;
+    // 走 dispatchCommand：遥测要求有控制权（controlOwner），直接 handleCommand 拿不到。
+    char modeLine[] = "MODE CHASSIS";
+    dispatchCommand(modeLine, ControlPort::Usb, 40000);
+    char layoutLine[] = "LAYOUT CBAD 1 1 1 1";
+    dispatchCommand(layoutLine, ControlPort::Usb, 40001);
+    char telemLine[] = "TELEM 1";
+    dispatchCommand(telemLine, ControlPort::Usb, 40002);
+    char streamLine[] = "MECANUM_STREAM 68 4 4 150";
+    dispatchCommand(streamLine, ControlPort::Usb, 40003);
+    assert(streamMotion && running && !closedLoopActive);
+    // 每 10 ms 每轮前进 50 计数 => 约 5000 counts/s。
+    int32_t ticks = 0;
+    Serial.output.clear();
+    for (uint32_t t = 40010; t <= 40100; t += 10) {
+      ticks += 50;
+      for (int i = 0; i < 4; ++i) encoders[i].count = ticks;
+      fakeMicros = t * 1000;
+      fakeNow = t;
+      serviceControl(fakeMicros);
+    }
+    for (int i = 0; i < 4; ++i)
+      assert(measuredSpeed[i] > 4000.0f && measuredSpeed[i] < 6000.0f);
+    // TLM 里实测轮速那四列（第 6..9 个字段）必须非零。
+    const size_t pos = Serial.output.rfind("TLM ");
+    assert(pos != std::string::npos);
+    const std::string line = Serial.output.substr(pos);
+    int fields[13] = {};
+    sscanf(line.c_str(), "TLM %d %d %d %d %d %d %d %d %d %d %d %d %d",
+           &fields[0], &fields[1], &fields[2], &fields[3], &fields[4], &fields[5],
+           &fields[6], &fields[7], &fields[8], &fields[9], &fields[10], &fields[11],
+           &fields[12]);
+    for (int i = 5; i <= 8; ++i) assert(fields[i] > 4000);
+    // 开环语义不变：输出仍是主机给的目标，没有被观测分支改动。
+    assert(streamMotion && levels[kStandby] == HIGH);
+    char stopLine[] = "STOP";
+    dispatchCommand(stopLine, ControlPort::Usb, 40200);
+    stopped();
+    std::cout << "PASS: open-loop MECANUM_STREAM reports real wheel speed in TLM\n";
+  }
 }

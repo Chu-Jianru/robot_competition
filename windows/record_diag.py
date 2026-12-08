@@ -43,6 +43,7 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from capture_hi import open_camera, rotate                             # noqa: E402
+from daily_tools import saved_text                                     # noqa: E402
 from tag_detector import TAG_ID                                       # noqa: E402
 
 HERE = Path(__file__).resolve().parent
@@ -423,9 +424,10 @@ def main() -> int:
          "dropped_frames": getattr(writer, "dropped", 0)})
     print("\n=== 诊断结果 ===")
     print(format_summary(result))
-    print(f"\n逐帧明细：{out_dir / 'frames.csv'}")
+    print(saved_text(f"\n逐帧明细：{out_dir / 'frames.csv'}"))
     if args.save_frames:
-        print(f"已保存 {result['saved_frames']} 帧 JPEG（丢弃 {result['dropped_frames']} 帧）")
+        message = f"已保存 {result['saved_frames']} 帧 JPEG（丢弃 {result['dropped_frames']} 帧）"
+        print(saved_text(message) if result['saved_frames'] else message)
     return 0
 
 

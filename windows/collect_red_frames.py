@@ -33,6 +33,7 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from capture_hi import open_camera, rotate                             # noqa: E402
+from daily_tools import saved_text                                     # noqa: E402
 from label_boxes import load_store, save_store                         # noqa: E402
 from orientation import decide_rotation, field_rotation                # noqa: E402
 from red_blocks import load_red_config, prelabel_boxes                  # noqa: E402
@@ -237,7 +238,7 @@ def main() -> int:
                             saved += 1
                             store_prediction(name, image)
                             boxes = len(load_store(labels_path)["images"][name]["boxes"])
-                            print(f"  已存 {name}（red={red}px，预填 {boxes} 个框）")
+                            print(saved_text(f"  已存 {name}（red={red}px，预填 {boxes} 个框）"))
                 continue
 
             if now < next_save:
@@ -258,8 +259,8 @@ def main() -> int:
                         saved += 1
                         store_prediction(name, image)
                         if saved % 10 == 0:
-                            print(f"  已存 {saved} 帧（重复跳过 {skipped_dup}，"
-                                  f"红色不足跳过 {skipped_red}）")
+                            print(saved_text(f"  已存 {saved} 帧（重复跳过 {skipped_dup}，"
+                                             f"红色不足跳过 {skipped_red}）"))
             if args.show:
                 preview = cv2.resize(image, (720, 720))
                 cv2.putText(preview, f"saved={saved} red={red}px", (8, 28),
@@ -274,8 +275,9 @@ def main() -> int:
         cv2.destroyAllWindows()
         write_manifest()
 
-    print(f"\n共保存 {saved} 帧到 {frames_dir}")
-    print(f"清单：{args.out / 'manifest.json'}")
+    message = f"\n共保存 {saved} 帧到 {frames_dir}"
+    print(saved_text(message) if saved else message)
+    print(saved_text(f"清单：{args.out / 'manifest.json'}"))
     if 0 < saved < 30:
         print("提示：不足 30 帧，建议换几批摆法/光照再补；每批只需几帧，但要有差异。")
     return 0

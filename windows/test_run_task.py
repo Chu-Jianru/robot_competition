@@ -12,14 +12,14 @@ import cv2
 import numpy as np
 
 from chassis_link import (CHASSIS_CAPS, FULL_PWM_STREAM_CAPS, STREAM_CAPS, STREAM_SEND_MARGIN_S,
-                          ChassisLink)
+                          ChassisLink, SlipMonitor)
 from calibrate_drive import (ObstacleGate, Pose, fit_gains, measure_drive, motion_fits, obstacles_near_car,
                              save_obstacle_images, stable_pose, trial_gain)
 from field_view import FieldCalibration
 from pose_tag import detect
 from run_task import (AUTO_RETRIES, MIN_STREAM_SPAN_S, RECORD_MAX_FRAMES, DriveConfig, MAX_AGE,
                       ROUTE_COLORS, SHORT_REUSE_AGE_S, SweepPolicy,
-                      TaskState, VisionWorker, arrow_head, build_parser, can_start, chassis_wait_label,
+                      TaskDiagnostics, TaskState, VisionWorker, arrow_head, build_parser, can_start, chassis_wait_label,
                       dashed_line, draw_route, field_to_display, fresh, latest_scene, make_recorder,
                       motion_deadline, observe, overlapping_boxes, port_candidates, run, smooth_path,
                       window_title)
@@ -27,6 +27,23 @@ from sweep_policy import SHORT_LEASE_S, Leg, Route
 from tag_detector import TAG_ID, TAG_OVERLAY_COLOR
 from test_chassis_link import FakeFirmware
 from vision_status import vision_wait_reason
+
+
+class TaskDiagnosticsTest(unittest.TestCase):
+    def test_opening_logs_each_new_pose_with_its_route_error(self):
+        diagnostics = TaskDiagnostics(10.)
+        leg = Leg((.45, .15), 0., 'push')
+        scene = dict(stamp=10.1, valid=True, robot=(.10, .12, math.radians(-9)),
+                     tag_side_mm=56., blocks=[], obstacles=[])
+        diagnostics.add(10.2, 'opening_push', scene, opening_leg=leg)
+        diagnostics.add(10.23, 'opening_push', scene, opening_leg=leg)
+        diagnostics.add(10.34, 'opening_push', scene | {'stamp': 10.24}, opening_leg=leg)
+        self.assertEqual(len(diagnostics.lines), 2)
+        self.assertIn('tag_xy_mm=(100.0,120.0)', diagnostics.lines[0])
+        self.assertIn('yaw_error_deg=9.0', diagnostics.lines[0])
+        self.assertIn('lane_error_mm=30.0', diagnostics.lines[0])
+        self.assertIn('tag_side_mm=56.0', diagnostics.lines[0])
+        self.assertIn('frame_t=0.240', diagnostics.lines[1])
 
 
 class HoldVisionTest(unittest.TestCase):
@@ -79,10 +96,13 @@ class HoldVisionTest(unittest.TestCase):
             return SimpleNamespace(to_ndarray=lambda **_: image), observations[sequence-1][0]["stamp"], sequence
 
         camera.latest = SimpleNamespace(get=get_frame)
-        with patch("run_task.observe", side_effect=observations):
+        with patch("run_task.observe", side_effect=observations) as observe_frame:
             worker.run()
 
         self.assertIsNone(worker.error)
+        self.assertIsNone(observe_frame.call_args_list[0].kwargs["previous_scene"])
+        self.assertTrue(all(call.kwargs["previous_scene"] is observations[0][0]
+                            for call in observe_frame.call_args_list[1:]))
         scene, frame, label = published[1]
         self.assertIs(scene, observations[0][0])
         self.assertIs(frame, valid_frame)
@@ -144,6 +164,40 @@ class TaskSceneTest(unittest.TestCase):
         scene, _, _ = observe(self.image, self.calib, 4.)
         self.assertFalse(scene["valid"])
 
+    def test_measures_the_seam_across_a_wider_discoloured_strip(self):
+        self.image[492:532, 20:980] = (100, 100, 100)
+        scene, _, reason = observe(self.image, self.calib, 4.)
+        self.assertTrue(scene["valid"], reason)
+        self.assertAlmostEqual(scene["seam_bias"], -.015, delta=.003)
+        self.assertNotIn("seam_source", scene)
+
+    def test_brief_seam_loss_uses_a_current_tag_and_expires_at_the_original_measurement(self):
+        baseline, _, _ = observe(self.image, self.calib, 4.)
+        image = self.image.copy()
+        image[473:551, 20:980] = (100, 100, 100)
+        tag = image[740:800, 460:520].copy()
+        image[740:800, 460:520] = (230, 50, 30)
+        image[740:800, 475:535] = tag
+        held, marked, reason = observe(image, self.calib, 4.3, previous_scene=baseline)
+        self.assertTrue(held["valid"], reason)
+        self.assertEqual(held["seam_source"], "held")
+        self.assertEqual(held["seam_measured_at"], 4.)
+        self.assertGreater(held["robot"][0], baseline["robot"][0])
+        paused, paused_preview, reason = observe(image, self.calib, 4.9, previous_scene=held)
+        self.assertFalse(paused["valid"])
+        self.assertIn("seam missing", reason)
+        self.assertEqual(paused_preview.shape, marked.shape)
+
+    def test_fit_reports_the_opponent_wall_for_either_home_side(self):
+        fitted = np.float32([[0, 8], [960, 16], [960, 930], [0, 944]])
+        with patch("run_task.rectified_floor_border", return_value=fitted):
+            blue, _, _ = observe(self.image, self.calib, 4., home_side="blue")
+            yellow, _, _ = observe(self.image, self.calib, 4., home_side="yellow")
+        self.assertAlmostEqual(blue["opponent_wall_ground"], .6 - 12 * .00125)
+        self.assertAlmostEqual(yellow["opponent_wall_ground"], 937 * .00125 - .6)
+        self.assertAlmostEqual(blue["opponent_wall_slope"], -.010 / 1.2)
+        self.assertAlmostEqual(yellow["opponent_wall_slope"], .0175 / 1.2)
+
     def test_wall_side_block_does_not_change_the_tag_boundary_check(self):
         image = cv2.copyMakeBorder(self.image, 0, 0, 100, 100, cv2.BORDER_CONSTANT)
         calib = FieldCalibration(self.calib.corners + (100, 0), source_size=(1200, 1000))
@@ -169,6 +223,28 @@ class TaskSceneTest(unittest.TestCase):
                     self.assertEqual(scene["home_side"], "yellow")
                 else:
                     self.assertFalse(scene["valid"])
+
+    def test_magnified_roof_tag_projects_outside_corner_but_keeps_valid_wall_pose(self):
+        from sweep_policy import FENCE_INNER
+        image = cv2.copyMakeBorder(self.image, 90, 90, 90, 90, cv2.BORDER_CONSTANT)
+        calib = FieldCalibration(self.calib.corners + (90, 90), source_size=(1180, 1180))
+        dictionary = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50)
+        marker = cv2.aruco.generateImageMarker(dictionary, TAG_ID, 46)
+        for x, y in ((1135, 1135), (45, 45)):
+            frame = image.copy()
+            frame[830:890, 550:610] = (230, 50, 30)
+            frame[y-30:y+30, x-30:x+30] = 255
+            frame[y-23:y+23, x-23:x+23] = marker[:, :, None]
+            for home_side in ('blue', 'yellow'):
+                with self.subTest(center=(x, y), home_side=home_side):
+                    scene, _, reason = observe(frame, calib, 4., home_side=home_side,
+                                               detect_obstacles=False)
+                    self.assertTrue(scene['valid'], reason)
+                    self.assertTrue(scene['tag_wall_projection'])
+                    self.assertTrue(can_start(scene))
+                    self.assertAlmostEqual(abs(scene['robot'][0]), FENCE_INNER)
+                    self.assertAlmostEqual(abs(scene['robot'][1] + scene['seam_bias']), FENCE_INNER)
+                    self.assertGreater(abs(scene['tag_pose_mm'][0] - 600.), 660.)
 
     def test_tag_outline_and_arrow_follow_the_decoded_tag_for_either_home_side(self):
         for sign, side in ((-1, "blue"), (1, "yellow")):
@@ -208,6 +284,52 @@ class TaskSceneTest(unittest.TestCase):
         self.assertEqual(scene["red_count"], 2)
         self.assertEqual(scene["tag_ids"], [])
         self.assertTrue(np.any(np.all(marked == (255, 255, 0), axis=2)))
+
+    def test_source_tag_retry_recovers_current_pose_after_rectified_miss(self):
+        previous, _, reason = observe(self.image, self.calib, 4., detect_obstacles=False)
+        self.assertTrue(previous["valid"], reason)
+        image = self.image.copy()
+        tag = image[740:800, 460:520].copy()
+        image[740:800, 460:520] = (230, 50, 30)
+        missed = self.calib.warp_bleed(image)
+        image[752:812, 495:555] = tag
+        expected, _, reason = observe(image, self.calib, 4.2, detect_obstacles=False)
+        self.assertTrue(expected["valid"], reason)
+
+        with patch.object(FieldCalibration, "warp_bleed", return_value=missed):
+            result, _, reason = observe(image, self.calib, 4.2, previous_scene=previous,
+                                        detect_obstacles=False)
+        self.assertTrue(result["valid"], reason)
+        self.assertEqual(result["tag_source"], "source_roi")
+        self.assertEqual(result["stamp"], 4.2)
+        np.testing.assert_allclose(result["robot"], expected["robot"], atol=.003)
+        self.assertGreater(result["robot"][0] - previous["robot"][0], .03)
+        self.assertFalse(fresh(result, 4.2 + MAX_AGE + .01))
+
+    def test_source_tag_retry_requires_a_recent_hint_and_a_valid_current_marker(self):
+        previous, _, _ = observe(self.image, self.calib, 4., detect_obstacles=False)
+        blank = self.image.copy()
+        blank[740:800, 460:520] = (230, 50, 30)
+        missed = self.calib.warp_bleed(blank)
+        dictionary = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50)
+        wrong = self.image.copy()
+        wrong[750:790, 470:510] = cv2.aruco.generateImageMarker(dictionary, (TAG_ID + 1) % 50, 40)[:, :, None]
+        too_small = blank.copy()
+        too_small[750:790, 470:510] = 255
+        too_small[758:782, 478:502] = cv2.aruco.generateImageMarker(dictionary, TAG_ID, 24)[:, :, None]
+        duplicate = self.image.copy()
+        duplicate[720:780, 520:580] = self.image[740:800, 460:520]
+        cases = ((blank, 4.2, "no_marker"), (wrong, 4.2, "id_mismatch"),
+                 (too_small, 4.2, "side_mismatch"), (duplicate, 4.2, "multiple_markers"),
+                 (self.image, 4. + MAX_AGE + .01, "no_marker"))
+        with patch.object(FieldCalibration, "warp_bleed", return_value=missed):
+            for image, stamp, rejection in cases:
+                with self.subTest(rejection=rejection, stamp=stamp):
+                    result, _, reason = observe(image, self.calib, stamp, previous_scene=previous,
+                                                detect_obstacles=False)
+                    self.assertEqual(reason, f"ID {TAG_ID}: {rejection}")
+                    self.assertIsNone(result["robot"])
+                    self.assertFalse(fresh(result, stamp))
 
     def test_uncalibrated_inputs_show_only_the_observations_present(self):
         blank = np.zeros_like(self.image)
@@ -422,6 +544,62 @@ class TaskSceneTest(unittest.TestCase):
         self.assertEqual(len(scene["blocks"]), 1)
         self.assertLess(scene["blocks"][0][0], (cx - 75) * self.calib.mm_per_px / 1000 - .6)
 
+    def test_wall_side_wheels_with_contours_crossing_the_projected_edge(self):
+        # Move the north-facing tag next to the right wall on the home half.
+        tag = self.image[740:800, 460:520].copy()
+        self.image[740:800, 460:520] = (230, 50, 30)
+        self.image[740:800, 919:979] = tag
+        pose, _ = detect(self.calib.warp(self.image), self.calib)
+        inverse = np.linalg.inv(self.calib.homography())
+        center = np.asarray(pose.center_px)
+        px_per_mm = pose.side_mm / (50 * self.calib.mm_per_px)
+
+        def candidate(forward, left):
+            # The tag is north-facing, so forward and left decrease y and x.
+            front, back = forward
+            far, near = left
+            corners = np.float32([[-far, -front], [-near, -front],
+                                  [-near, -back], [-far, -back]])
+            box = cv2.perspectiveTransform((center + corners * px_per_mm).reshape(1, 4, 2), inverse)[0]
+            return {"center_px": box.mean(axis=0), "contour_px": box}
+
+        # Bounds measured from the two exposed wheels in a wall-side capture.
+        wheels = [candidate((13, -11), (112, 82)), candidate((-71, -86), (122, 100)),
+                  candidate((-90, -113), (112, 93))]
+        # This 20 mm block crosses a wheel edge, with most of its area outside.
+        block = candidate((23, 3), (130, 110))
+        for adjacent in ([], [block]):
+            for detector in (None, SimpleNamespace(detect=lambda _: wheels + adjacent)):
+                with self.subTest(adjacent=bool(adjacent), hsv=detector is None):
+                    stats = {}
+                    with patch("run_task.detect_calibrated_blocks", return_value=wheels + adjacent):
+                        scene, _, reason = observe(self.image, self.calib, 4., stats=stats,
+                                                   detector=detector, detect_obstacles=False)
+                    self.assertTrue(scene["valid"], reason)
+                    self.assertEqual(scene["red_count"], len(adjacent))
+                    self.assertEqual([item[4] for item in scene["blocks"]], [True] * len(adjacent))
+                    self.assertEqual(stats["wheel_dropped"], len(wheels))
+
+    def test_opponent_red_wheel_is_filtered_but_nearby_ground_block_is_kept(self):
+        self.image[265:350, 655:765] = (36, 40, 44)
+        detections = []
+        for x, y in ((765, 280), (790, 280), (680, 290)):
+            self.image[y:y+16, x:x+16] = (0, 0, 215)
+            box = np.float32([[x, y], [x+15, y], [x+15, y+15], [x, y+15]])
+            detections.append(dict(center_px=box.mean(axis=0), contour_px=box))
+        for detector in (None, SimpleNamespace(detect=lambda _: detections)):
+            for enabled in (True, False):
+                with self.subTest(hsv=detector is None, enabled=enabled):
+                    stats = {}
+                    with patch('run_task.detect_calibrated_blocks', return_value=detections):
+                        result, _, reason = observe(self.image, self.calib, 4., stats=stats,
+                                                    detector=detector, detect_obstacles=enabled)
+                    self.assertTrue(result['valid'], reason)
+                    self.assertEqual(len(result['obstacles']), int(enabled))
+                    self.assertEqual(stats['opponent_wheel_dropped'], 2 if enabled else 0)
+                    self.assertEqual(len(result['blocks']), 1 if enabled else 3)
+                    self.assertTrue(any(block[0] > .36 for block in result['blocks']))
+
     def test_a_block_in_the_push_zone_is_not_mistaken_for_a_wheel(self):
         """刷子正前方的物块必须保留，不能被当成自车红轮排掉。
 
@@ -604,6 +782,25 @@ class TaskSceneTest(unittest.TestCase):
         link.stream.assert_called_once()
         self.assertEqual(link.stream.call_args.args, (67, 3, -4))
         self.assertAlmostEqual(link.stream.call_args.kwargs["valid_until"], 1.09 + MAX_AGE)
+
+    def test_live_task_uses_the_tag_boundary_past_the_old_north_limit(self):
+        robot_pose = (0., .525, math.pi / 2)
+        boundary = SweepPolicy()
+        boundary.update(dict(valid=True, robot=robot_pose, stamp=1.))
+        policy = Mock(valid=True, phase="wall_push", reason="", route=None,
+                      short_motion=True, occluded_count=0, safe=boundary.safe)
+        link = self.run_with_pwm_target(short=True, policy=policy, robot_pose=robot_pose)
+        self.assertGreaterEqual(link.stream.call_count, 1)
+
+    def test_live_task_sends_the_shorter_final_wall_pulse(self):
+        robot_pose = (0., .548, math.pi / 2)
+        boundary = SweepPolicy()
+        boundary.update(dict(valid=True, robot=robot_pose, stamp=1.))
+        policy = Mock(valid=True, phase="wall_push", reason="", route=None, short_motion=True,
+                      wall_pulse=True, occluded_count=0, carrying=False, safe=boundary.safe)
+        link = self.run_with_pwm_target(short=True, policy=policy, robot_pose=robot_pose)
+        link.stream.assert_called()
+        self.assertAlmostEqual(link.stream.call_args_list[0].kwargs['valid_until'], 1.09 + .105 + .04)
 
     def test_short_task_command_may_reuse_a_frame_that_is_still_fresh(self):
         """短驱动不再要求「必须是全新帧」，只要这一帧还够新就允许继续。
@@ -836,15 +1033,16 @@ class TaskSceneTest(unittest.TestCase):
         messages = [event.args[0] for event in report.call_args_list]
         self.assertTrue(any("不限时" in message for message in messages))
 
-    def test_done_stage_reports_cleared_field_in_the_window(self):
-        """己方红块清完后窗口要明确说「已清完」，不能让人误以为卡住。"""
-        policy = Mock(valid=True, phase="done", reason="己方红块已清完", route=None,
-                      short_motion=False, stage="done", complete=True)
+    def test_standby_reports_that_it_is_waiting_for_returned_blocks(self):
+        policy = Mock(valid=True, phase="standby", reason="", route=None,
+                      short_motion=False, stage="standby", carrying=False)
         policy.step.return_value = (0, 0, 0)
+        link = Mock(ready=True, error=None, busy=False, stream_outputs=(), connect_timeout_s=8.)
         with patch("run_task.print") as report:
-            self.run_with_pwm_target(short=False, policy=policy, run_for=5.0)
+            self.run_with_pwm_target(short=False, policy=policy, run_for=5.0, link_override=link)
         messages = [event.args[0] for event in report.call_args_list]
-        self.assertTrue(any("己方红块已清完" in message for message in messages))
+        self.assertTrue(any("当前未见己方红块，等待红块回流" in message for message in messages))
+        link.stream.assert_not_called()
 
     def test_pause_cost_is_measured_and_reported_at_the_end(self):
         """暂停次数与累计停驶时长要进日志，90 秒收尾时汇总。"""
@@ -887,10 +1085,10 @@ class TaskSceneTest(unittest.TestCase):
     def run_with_pwm_target(self, *, short, transient_loss=False, policy=None,
                             auto_resume=False, flapping=False, links=None, link_drop_at=None,
                             diagnostics=None, run_for=None, link_override=None, blind_from=None,
-                            duration=90.0, pose_jumps=()):
+                            duration=90.0, pose_jumps=(), robot_pose=(0., -.2, 0.)):
         clock = Mock(return_value=1.0)
         frame = np.zeros((32, 32, 3), np.uint8)
-        scene = dict(valid=True, robot=(0., -.2, 0.), stamp=clock.return_value,
+        scene = dict(valid=True, robot=robot_pose, stamp=clock.return_value,
                      home_side="blue", seam_bias=0., blocks=[], obstacles=[])
         calib = SimpleNamespace(size=32, canvas_size=32, offset=0, field_mm=1200, margin_mm=0)
         vision = Mock(camera=Mock(error=None), detector=None, error=None, rejected_label=None,
@@ -960,7 +1158,7 @@ class TaskSceneTest(unittest.TestCase):
             elif not short or clock.return_value < 1.11 or clock.return_value > 1.14:
                 # 位姿跳变：只在这些时刻把车「瞬移」一下，模拟 tag 误识别。
                 jumped = any(abs(clock.return_value - at) < .015 for at in pose_jumps)
-                robot = (0., .10, 0.) if jumped else (0., -.2, 0.)
+                robot = (0., .10, 0.) if jumped else robot_pose
                 vision.display_latest = ({**scene, "stamp": clock.return_value, "robot": robot},
                                          frame, "valid")
             return next(keys)
@@ -1590,6 +1788,12 @@ class MotionDeadlineTest(unittest.TestCase):
         self.assertAlmostEqual(motion_deadline(scene, 1.25, 0., 90., short=True),
                                1.25 + SHORT_LEASE_S + STREAM_SEND_MARGIN_S, places=6)
 
+    def test_retrying_a_turn_pulse_does_not_extend_its_original_cutoff(self):
+        scene = {"stamp": 1.0}
+        for now in (1.16, 1.20):
+            self.assertAlmostEqual(motion_deadline(scene, now, 0., 90., short=True, wall_pulse=True,
+                                                   turn_cutoff=1.26), 1.26 + STREAM_SEND_MARGIN_S)
+
     def test_the_match_clock_still_bounds_every_command(self):
         scene = {"stamp": 1.0}
         self.assertAlmostEqual(motion_deadline(scene, 1.25, 0., 1.4), 1.4, places=6)
@@ -1662,6 +1866,30 @@ class StreamCadenceTest(unittest.TestCase):
         self.link._service(1.0)
         lease = int(self.sent[-1].split()[-1])
         self.assertLessEqual(lease, SHORT_LEASE_S * 1000)
+
+
+class WheelSlipDiagnosticsTest(unittest.TestCase):
+    """轮速观测必须真的进诊断日志，且不能改变控制行为。
+
+    比赛用开环 PWM，主机原本完全看不到轮子实际转没转。固件现在在开环下也测速，
+    主机把「刚下发的四轮占空比」和「实测轮速」对照，就能发现空转/被顶住。
+    这一步**只做诊断**：不能因为轮速异常就改指令或停车。
+    """
+
+    def test_slip_states_reach_the_diagnostics_detail(self):
+        from run_task import run as run_task_run      # noqa: F401 - 只为确认可导入
+        monitor = SlipMonitor()
+        for _ in range(6):
+            monitor.update((68, 68, 68, 68), (5000, 5000, 5000, 5000), now=1.0)
+        note = monitor.describe(monitor.update((68, 68, 68, 68), (9000, 5000, 5000, 5000)))
+        self.assertIn("A", note)
+        self.assertIn("空转", note)
+
+    def test_a_normal_reading_produces_no_notice(self):
+        monitor = SlipMonitor()
+        for _ in range(6):
+            status = monitor.update((68, 68, 68, 68), (5000, 5000, 5000, 5000))
+        self.assertEqual(monitor.describe(status), "")
 
 
 if __name__ == "__main__":

@@ -23,6 +23,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from daily_tools import saved_text                                            # noqa: E402
 from red_blocks import detect_red_blocks, filter_by_size_mm, load_red_config   # noqa: E402
 from tag_detector import TAG_ID, detect_markers, draw_tag_heading  # noqa: E402
 
@@ -143,7 +144,7 @@ def main() -> None:
         ok, buf = cv2.imencode(".png", marked)
         if ok:
             buf.tofile(str(out_path))
-            print(f"  标注图：{out_path}")
+            print(saved_text(f"  标注图：{out_path}"))
 
 
 if __name__ == "__main__":

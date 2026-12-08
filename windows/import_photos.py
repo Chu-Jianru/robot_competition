@@ -21,6 +21,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+from daily_tools import saved_text
 from orientation import apply_rotation, centroids, choose_rotation, field_rotation  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
@@ -104,7 +105,7 @@ def main() -> int:
     print(f"导入 {len(entries)} 张到 {frames}")
     print("旋转统计：" + "，".join(f"{degrees}° x{count}"
                                   for degrees, count in sorted(rotations.items())))
-    print(f"清单：{args.out / 'manifest.json'}")
+    print(saved_text(f"清单：{args.out / 'manifest.json'}"))
     print(f"下一步：python windows\\label_boxes.py \"{frames}\"")
     return 0
 

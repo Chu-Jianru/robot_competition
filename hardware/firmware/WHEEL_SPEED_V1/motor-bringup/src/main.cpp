@@ -39,6 +39,10 @@ constexpr uint32_t kHoldReleaseGuardMs = 60;
 constexpr uint32_t kControlPeriodUs = 10000;
 constexpr uint32_t kControlMaxGapUs = 50000;
 constexpr uint32_t kTelemetryPeriodMs = 50;
+// 开环（MECANUM_STREAM 直接 PWM）时也要按同样节拍测速，否则 TLM 里的实测轮速
+// 永远是 0——比赛跑的就是开环，主机因此拿不到任何轮速信息（无法做打滑/空转检测，
+// 也无法用实测数据替换主机侧写死的速度模型）。这里只更新观测量，不参与输出。
+constexpr uint32_t kObservePeriodUs = 10000;
 constexpr uint32_t kPwmFrequencyHz = 10000;
 constexpr int kPwmResolutionBits = 8;
 // 标定先等待稳定，再取末段计数。60% 不转时仅重试一次 75%。
@@ -101,6 +105,9 @@ const char* lastFaultReason = "none";
 // 20 Hz 遥测开关。模式切换、断链、撤销控制权都会关闭，避免向已失权的端口继续发送。
 bool telemEnabled = false;
 uint32_t lastTelemMs = 0;
+// 开环测速的采样时刻与上一次计数快照，独立于闭环的 lastControlUs/lastEncoderCount。
+uint32_t lastObserveUs = 0;
+int32_t observeCounts[4] = {};
 
 // running 覆盖开环/闭环动作；标定独立使用 calibrating。
 // 标定期间的失联保护由 serviceConnections 的 ownerContactAt 执行。
@@ -154,18 +161,25 @@ void IRAM_ATTR encoderEdgeB() { encoderEdgeFor(1); }
 void IRAM_ATTR encoderEdgeC() { encoderEdgeFor(2); }
 void IRAM_ATTR encoderEdgeD() { encoderEdgeFor(3); }
 
-void printEncoder(int channel = -1) {
+// `verbose=false` 表示「这只是观测细节」：USB 面板照旧打印，蓝牙口直接不发。
+// 蓝牙只有 16 包发送队列，任务模式每帧 HOLD 都会发 STOP，若每次再追加四条 ENC，
+// 回包量翻五倍，正是把队列顶满、进而断链的直接原因（2026-12-01 10:12 那局）。
+void printEncoder(int channel = -1, bool verbose = true) {
   if (channel < 0) {
-    for (int i = 0; i < 4; ++i) printEncoder(i);
+    for (int i = 0; i < 4; ++i) printEncoder(i, verbose);
     return;
   }
+  if (!verbose && replyPort == ControlPort::Bluetooth) return;
   portENTER_CRITICAL(&encoderMux);
   const int32_t count = encoders[channel].count;
   const uint32_t invalid = encoders[channel].invalid;
   portEXIT_CRITICAL(&encoderMux);
-  reply.printf("ENC %c ticks=%ld invalid=%lu A=%d B=%d\r\n",
-                'A' + channel, static_cast<long>(count), static_cast<unsigned long>(invalid),
-                digitalRead(kMotors[channel].encA), digitalRead(kMotors[channel].encB));
+  char line[96];
+  snprintf(line, sizeof(line), "ENC %c ticks=%ld invalid=%lu A=%d B=%d\r\n",
+           'A' + channel, static_cast<long>(count), static_cast<unsigned long>(invalid),
+           digitalRead(kMotors[channel].encA), digitalRead(kMotors[channel].encB));
+  // 观测类回包标记为可丢：蓝牙拥塞时丢掉这一条即可，不能因此判链路失效。
+  reply.println(line, verbose);
 }
 
 // 一个临界区内取四路计数，避免四个控制轮读到不同时刻的快照。
@@ -189,6 +203,9 @@ void resetClosedLoop() {
     lastEncoderCount[i] = 0;
   }
   for (int i = 0; i < 4; ++i) faultMonitor[i].reset();
+  // 开环观测状态一并复位：重新开始时不能拿上一次的旧计数算增量。
+  lastObserveUs = 0;
+  for (int i = 0; i < 4; ++i) observeCounts[i] = 0;
 }
 
 // 解除故障闭锁：状态、原因与计时器全部回到初始值。仅 STOP/切换模式/撤销控制调用。
@@ -590,18 +607,52 @@ void maybeSendTelemetry(uint32_t nowMs) {
     if (Serial.availableForWrite() < length) return;  // 跳过本轮，不阻塞控制 tick
     Serial.printf("%s", line);
   } else {
-    reply.printf("%s", line);  // 蓝牙：现有 16 包队列，不在此阻塞
+    // 蓝牙：遥测是纯观测数据，拥塞时允许整条丢弃，不能因此判链路失效。
+    reply.printfDrop("%s", line);
   }
   lastTelemMs = nowMs;
 }
 
+// 开环（直接 PWM）时的纯观测测速：只更新 measuredSpeed，不写任何输出。
+//
+// 比赛用的是 MECANUM_STREAM 开环，serviceControl() 在这种情况下第一行就返回，
+// 于是 measuredSpeed 永远是 0、TLM 里实测轮速全零——主机既做不了打滑/空转检测，
+// 也没法用实测数据替换自己写死的速度模型。这里补一条只读的分支。
+//
+// 注意：**绝不在这里调用 wheelPids 或写 PWM**。开环的语义就是「主机给多少就输出
+// 多少」，加任何输出都会改变比赛行为。
+void observeWheelSpeed(uint32_t nowUs) {
+  const uint32_t dtUs = nowUs - lastObserveUs;
+  if (dtUs < kObservePeriodUs) return;
+  if (dtUs > kControlMaxGapUs) {
+    // 间隔太长：清窗口重新起算，避免把停顿期间的速度带进下一段。
+    for (int i = 0; i < 4; ++i) speedEstimators[i].reset();
+    snapshotEncoders(observeCounts);
+    lastObserveUs = nowUs;
+    return;
+  }
+  int32_t counts[4];
+  snapshotEncoders(counts);
+  for (int i = 0; i < 4; ++i) {
+    const int32_t delta =
+        (counts[i] - observeCounts[i]) * calibrationData.wheel[i].sign;
+    observeCounts[i] = counts[i];
+    measuredSpeed[i] = speedEstimators[i].update(delta, dtUs);
+  }
+  lastObserveUs = nowUs;
+}
+
 // 10 ms 控制 tick：计数快照 → 测速 → 目标斜坡 → PI → 逻辑占空比 → PWM。
 void serviceControl(uint32_t nowUs) {
-  maybeSendTelemetry(millis());  // 无论闭环是否 active 都按 20 Hz 节拍发送。
   if (!closedLoopActive || calibrating) {
+    // 开环/空闲：只测速给 TLM 用，不参与输出（闭环时下面会自己测）。
+    // 必须在 maybeSendTelemetry() **之前**更新，否则发出去的是上一轮的旧值。
+    if (!calibrating) observeWheelSpeed(nowUs);
+    maybeSendTelemetry(millis());
     lastControlUs = nowUs;  // 空闲时不积累 dt；重新启动由 startClosedLoop 重置。
     return;
   }
+  maybeSendTelemetry(millis());
   const uint32_t dtUs = nowUs - lastControlUs;
   if (dtUs < kControlPeriodUs) return;  // 累积到控制周期再服务，按实际 dt 运算。
   if (dtUs > kControlMaxGapUs) {
@@ -873,7 +924,7 @@ void handleChassis(const char* line, uint32_t now) {
     if (allZero) {  // 全零只停车，不要求标定/布局；与显式 STOP 不同，不清故障闩锁。
       stopMotor(now);
       reply.println("STOPPED command");
-      printEncoder();
+      printEncoder(-1, false);   // 同上：停车回执才是主机要等的，ENC 可丢。
       return;
     }
     // 故障闭锁优先于布局/标定/冷却答复：闭锁期间先要求显式 STOP，重发/双击不能重新上电。
@@ -955,7 +1006,7 @@ void handleChassis(const char* line, uint32_t now) {
   if (output[0] == 0 && output[1] == 0 && output[2] == 0 && output[3] == 0) {
     stopMotor(now);
     reply.println("STOPPED command");
-    printEncoder();
+    printEncoder(-1, false);     // 同上：停车回执才是主机要等的，ENC 可丢。
     return;
   }
   if (hold && faultLatched) { reply.println("ERROR fault latched; send STOP"); return; }
@@ -1015,23 +1066,33 @@ void handleCommand(char* line, uint32_t now) {
     return;
   }
   if (strcmp(line, "CAPS") == 0) {
-    // Bundle lines into two writes to keep a single CAPS reply from filling the SPP queue.
+    // CAPS 是整套协议里唯一的大突发（12 行、约 470 字节）。旧实现把它分成
+    // 206 + 250 两次写，但 BluetoothSerial 的 SPP_TX_MAX 只有 330：第二次写会
+    // 先凑满 330 再补余量，等于一次推 456 字节。实测蓝牙侧这条回包 0.867 s 才
+    // 收全（紧接着的 WHO 只要 0.008 s），中途丢包时库会静默丢弃已排队字节，
+    // 固件侧看不到任何错误——表现就是「CAPS 前半段到了、后半段没了」→ 握手超时
+    // → 关端口重连 → 再次撞同一个 CAPS → Windows 最终返回 121。
+    //
+    // 现在拆成 4 段、每段 3 行（≤120 字节），每次写都远小于 SPP_TX_MAX，
+    // 主机侧按行解析，拆包对协议完全透明。
     reply.printf("CAPS MOTORS=ABCD PINS=FOUR_V2\r\n"
                  "FIRMWARE VERSION=V3\r\n"
-                 "CHASSIS_HOLD LEASE_MS=%lu\r\n"
-                 "CHASSIS_HOLD_RELEASE GUARD_MS=%lu\r\n"
+                 "CHASSIS_HOLD LEASE_MS=%lu\r\n",
+                 static_cast<unsigned long>(kHoldTimeoutMs));
+    reply.printf("CHASSIS_HOLD_RELEASE GUARD_MS=%lu\r\n"
                  "CHASSIS_MANUAL LEASE_MS=%lu\r\n"
-                 "CHASSIS_STREAM LEASE_MS=%lu\r\n"
-                 "CHASSIS_PWM_STREAM MAX_DUTY=%d\r\n",
-                 static_cast<unsigned long>(kHoldTimeoutMs), static_cast<unsigned long>(kHoldReleaseGuardMs),
-                 static_cast<unsigned long>(kHoldTimeoutMs), static_cast<unsigned long>(kStreamLeaseMs),
-                 kStreamMaxOutput);
-    reply.printf("CHASSIS_SPEED_STREAM LEASE_MS=%lu\r\n"
-                 "CHASSIS_SPEED_PWM_MAX=%d\r\n"
-                 "CHASSIS_CAPS API=MECANUM_V2 MIX=X UNITS=PERCENT FORWARD=UNIFIED\r\n"
-                 "CHASSIS_CAPS2 API=WHEEL_SPEED_V1 CLOSED=1 CAL=1 TELEM=1 PID=MILLI\r\n"
-                 "LINK_CAPS USB=1 BT=%s OWNER=EXCLUSIVE NAME=PushRobot-ESP32\r\n",
-                 static_cast<unsigned long>(kStreamLeaseMs), kSpeedStreamMaxDuty, bluetoothReady ? "SPP" : "OFF");
+                 "CHASSIS_STREAM LEASE_MS=%lu\r\n",
+                 static_cast<unsigned long>(kHoldReleaseGuardMs),
+                 static_cast<unsigned long>(kHoldTimeoutMs),
+                 static_cast<unsigned long>(kStreamLeaseMs));
+    reply.printf("CHASSIS_PWM_STREAM MAX_DUTY=%d\r\n"
+                 "CHASSIS_SPEED_STREAM LEASE_MS=%lu\r\n"
+                 "CHASSIS_SPEED_PWM_MAX=%d\r\n",
+                 kStreamMaxOutput, static_cast<unsigned long>(kStreamLeaseMs), kSpeedStreamMaxDuty);
+    reply.printf("CHASSIS_CAPS API=MECANUM_V2 MIX=X UNITS=PERCENT FORWARD=UNIFIED\r\n"
+                 "CHASSIS_CAPS2 API=WHEEL_SPEED_V1 CLOSED=1 CAL=1 TELEM=1 PID=MILLI\r\n");
+    reply.printf("LINK_CAPS USB=1 BT=%s OWNER=EXCLUSIVE NAME=PushRobot-ESP32\r\n",
+                 bluetoothReady ? "SPP" : "OFF");
     return;
   }
   if (strcmp(line, "POLARITY") == 0) {
@@ -1229,7 +1290,10 @@ void handleCommand(char* line, uint32_t now) {
     stopMotor(now);
     clearFault();  // 显式 STOP 是解除故障闭锁的唯一常规途径。
     reply.println("STOPPED command");
-    printEncoder();
+    // STOP 的四路 ENC 回包按「非关键」发：主机等的是 `STOPPED`，ENC 只是附带的
+    // 观测数据。任务模式每帧都会 HOLD 发 STOP，若每次都追加四条 ENC，蓝牙回包
+    // 量会翻五倍，正是把发送队列顶满的直接原因（2026-12-01 10:12 那局）。
+    printEncoder(-1, false);
     return;
   }
   if (strcmp(line, "STATUS") == 0) {

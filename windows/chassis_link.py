@@ -108,7 +108,7 @@ class ChassisLink:
                  strict=False, recover_cooldown=False, require_stream=False,
                  require_speed_stream=False, require_full_pwm=False, require_manual=False,
                  stream_pipeline=False, renew_stream=False, stream_trace=None,
-                 caps_cache=None):
+                 caps_cache=None, telemetry=False):
         self.port = port
         self.layout = layout
         self.baudrate = baudrate
@@ -185,6 +185,10 @@ class ChassisLink:
         self._error = None
         self._last_stop = None
         self._enc = {}
+        # 最近一行 20 Hz 遥测 (ms, 目标×4, 实测×4, 输出×4)，见 _parse_telemetry()。
+        self._telemetry = None
+        self._telemetry_at = 0.0
+        self._telemetry_enabled = telemetry
         self.events = deque(maxlen=200)
         self.stream_trace = stream_trace if stream_trace is not None else deque(maxlen=80)
 
@@ -1107,6 +1111,10 @@ class ChassisLink:
                 self._write("PING")
                 with self._lock:
                     self._last_heartbeat = now
+                if self._telemetry_enabled:
+                    # 固件默认关遥测（模式切换也会关），握手完成后显式打开一次。
+                    # 遥测包很小且固件按可丢包发送，不会挤占指令回执。
+                    self._write("TELEM 1")
         elif line.startswith("CHASSIS_RUN") or line == "HOLD_OK":
             with self._lock:
                 self._hold_awaiting_reply = False
@@ -1210,6 +1218,8 @@ class ChassisLink:
                 raise ChassisError(line)
             with self._lock:
                 self._running = False
+        elif line.startswith("TLM "):
+            self._parse_telemetry(line, now)
         elif line.startswith("ENC "):
             self._parse_encoder(line)
         elif line.startswith("ENC_SNAPSHOT "):
@@ -1219,6 +1229,47 @@ class ChassisLink:
             with self._lock:
                 self._encoder_sample = counts
 
+
+    def _parse_telemetry(self, line, now):
+        """解析 20 Hz 遥测：`TLM <ms> <目标A..D> <实测A..D> <输出A..D>`。
+
+        这是主机唯一能看到的轮速来源。比赛用开环 `MECANUM_STREAM`，固件现在
+        也会在开环下测速（只更新观测量、不参与输出），所以这里能拿到真实轮速，
+        用来：
+          - 把「占空比 → 实测轮速」标定出来，替换策略里写死的速度模型；
+          - 检测打滑/空转/被顶住（指令给的是 PWM，轮速却不涨或不成比例）；
+          - 为将来的角速度内环提供反馈。
+
+        13 个字段任何一条不合法就整行丢弃：遥测只是观测，不能因为一行坏数据
+        把链路判死（`strict` 模式也不抛）。
+        """
+        parts = line.split()
+        if len(parts) != 14:
+            return
+        try:
+            values = tuple(int(value) for value in parts[1:])
+        except ValueError:
+            return
+        with self._lock:
+            self._telemetry = values
+            self._telemetry_at = now
+
+    @property
+    def telemetry(self):
+        """最近一行遥测 `(ms, 目标×4, 实测×4, 输出×4)`；没有则 None。"""
+        with self._lock:
+            return self._telemetry
+
+    def wheel_speed(self):
+        """最近一次的实测轮速（counts/s，A/B/C/D 通道顺序）；没有则 None。"""
+        with self._lock:
+            telemetry = self._telemetry
+        return None if telemetry is None else telemetry[5:9]
+
+    def wheel_sample(self):
+        """Return the host reception time and the four observed speeds."""
+        with self._lock:
+            return None if self._telemetry is None else (self._telemetry_at, self._telemetry[5:9])
 
     def _parse_encoder(self, line):
         # ENC A ticks=123 invalid=0 A=1 B=0
@@ -1241,6 +1292,86 @@ def list_ports():
     except ImportError:
         return []
     return [p.device for p in _list.comports()]
+
+
+class SlipMonitor:
+    """用遥测的「指令 PWM」和「实测轮速」判断轮子是不是在打滑/空转/被顶住。
+
+    比赛用开环 PWM，主机本来完全看不到轮子实际转没转。固件现在在开环下也测速，
+    于是同一个占空比在不同状态下会给出不同的实测轮速：
+
+      - **正常**：轮速随占空比近似线性增长（有 60% 死区，低于它不转）；
+      - **打滑/空转**：轮速明显高于同占空比的历史水平（轮子悬空、地面太滑）；
+      - **被顶住/卡死**：给了占空比但轮速几乎不涨（撞墙、被块卡住）。
+
+    判据用**相对**量：拿本轮实测和「同一占空比档位的历史中位数」比，而不是写死
+    counts/s，因为电池电压、地面、负载都会变。样本不足时不判，避免刚起步就误报。
+
+    只做诊断，不参与控制：检出后写日志/窗口提示，是否处理交给策略。
+    """
+
+    # 占空比分档宽度：每 5% 一档，档内取中位数。
+    BUCKET = 5
+    # 每档至少攒这么多样本才敢下结论。
+    MIN_SAMPLES = 5
+    # 高于同档中位数这么多算空转；低于这么多算被顶住。
+    SLIP_RATIO = 1.45
+    STALL_RATIO = .45
+    # 低于这个占空比轮子本来就可能不转（60% 死区），不做判断。
+    MIN_DUTY = 62
+
+    def __init__(self):
+        self.samples = {}          # bucket -> [轮速...]
+        self.last = {}             # 轮位 -> 状态字符串
+        self.events = deque(maxlen=50)
+
+    @staticmethod
+    def bucket(duty):
+        return int(abs(duty) // SlipMonitor.BUCKET) * SlipMonitor.BUCKET
+
+    def update(self, duty, speeds, *, wheel_names="ABCD", now=0.):
+        """喂一次「指令占空比 + 四轮实测轮速」，返回 {轮位: 状态}。
+
+        `duty` 是四轮的目标占空比（与 `speeds` 同顺序）；`speeds` 是 counts/s。
+        """
+        status = {}
+        for index, (target, speed) in enumerate(zip(duty, speeds)):
+            name = wheel_names[index]
+            if abs(target) < self.MIN_DUTY:
+                status[name] = 'idle'
+                continue
+            key = (name, self.bucket(target), target > 0)
+            history = self.samples.setdefault(key, [])
+            state = 'ok'
+            if len(history) >= self.MIN_SAMPLES:
+                ordered = sorted(history)
+                median = ordered[len(ordered) // 2]
+                magnitude = abs(speed)
+                if median > 0:
+                    ratio = magnitude / median
+                    if ratio > self.SLIP_RATIO:
+                        state = 'slip'
+                    elif ratio < self.STALL_RATIO:
+                        state = 'stall'
+            # 只在判为正常时纳入样本：打滑/被顶住的读数会把中位数本身带歪。
+            if state == 'ok':
+                history.append(abs(speed))
+                if len(history) > 60:
+                    del history[0]
+            if state != self.last.get(name):
+                self.last[name] = state
+                if state != 'ok':
+                    self.events.append((round(now, 2), name, state))
+            status[name] = state
+        return status
+
+    def describe(self, status):
+        """给日志/窗口用的一句话；全部正常返回空串。"""
+        labels = {'slip': '空转', 'stall': '被顶住'}
+        bad = [f"{name}{labels[state]}" for name, state in sorted(status.items()) if state in labels]
+        if not bad:
+            return ''
+        return '轮速提示 ' + ' '.join(bad)
 
 
 def bluetooth_ports():

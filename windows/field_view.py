@@ -23,7 +23,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from daily_tools import menu_text
+from daily_tools import menu_text, saved_text
 from field_vision import HSV, find_seam
 
 FIELD_MM = 1200.0
@@ -221,7 +221,7 @@ def calibrate_image(img: np.ndarray, out_path: Path, window: str,
                 return None
             if key in (13, 10) and calib is not None:
                 calib.save(out_path)
-                print(menu_text(f"标定已保存到 {out_path}。", 32))
+                print(saved_text(f"标定已保存到 {out_path}。"))
                 return calib
     finally:
         if cv2.getWindowProperty(window, cv2.WND_PROP_VISIBLE) >= 1:

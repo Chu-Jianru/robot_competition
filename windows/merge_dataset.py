@@ -26,6 +26,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from daily_tools import saved_text                                   # noqa: E402
 from label_boxes import load_store, save_store                      # noqa: E402
 from red_blocks import load_red_config, prelabel_boxes              # noqa: E402
 
@@ -106,8 +107,8 @@ def main() -> int:
     result = merge(args.target, args.source, args.prefix, not args.no_prefill, config)
     print(f"并入 {result['added']} 张，跳过 {result['skipped']} 张；"
           f"标注文件现在共 {result['total_images']} 条")
-    print(f"标注：{result['labels']}")
-    print("来源记录：sources.json")
+    print(saved_text(f"标注：{result['labels']}"))
+    print(saved_text("来源记录：sources.json"))
     return 0
 
 

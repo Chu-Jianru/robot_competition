@@ -23,6 +23,7 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from daily_tools import saved_text  # noqa: E402
 from tag_detector import TAG_ID  # noqa: E402
 
 DPI = 600.0
@@ -152,8 +153,8 @@ def main() -> None:
     page.save(pdf_path, "PDF", resolution=DPI)
     verify(page)
     print(f"page px: {page.size[0]}x{page.size[1]} @ {DPI:.0f} dpi")
-    print(f"wrote {png_path}")
-    print(f"wrote {pdf_path}")
+    print(saved_text(f"wrote {png_path}"))
+    print(saved_text(f"wrote {pdf_path}"))
 
 
 if __name__ == "__main__":

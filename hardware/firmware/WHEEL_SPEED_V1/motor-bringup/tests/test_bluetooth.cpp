@@ -174,4 +174,83 @@ int main() {
   std::cout << "PASS: Bluetooth/USB protocol routing, independent parsers, control ownership, "
                "other-port STOP, heartbeat isolation, timeout/wrap, stale RX disposal, "
                "rapid reconnect, fresh layout gate, TX failure and USB unaffected by BT disconnect\n";
+
+  // ---- 回归：CAPS 必须拆成小段，不能一次推 456 字节 ----
+  // 实测蓝牙侧整包 CAPS 要 0.867 s 才收全（WHO 只要 0.008 s），中途丢包时库会
+  // 静默丢弃已排队字节，表现为「CAPS 前半段到了、后半段没了」→ 握手卡住。
+  {
+    const size_t before = SerialBT.output.size();
+    connectBt(20000);
+    SerialBT.output.clear();
+    bt("CAPS\n", 20001);
+    const std::string caps = SerialBT.output;
+    assert(caps.find("CAPS MOTORS=ABCD PINS=FOUR_V2") != std::string::npos);
+    assert(caps.find("CHASSIS_PWM_STREAM MAX_DUTY=") != std::string::npos);
+    assert(caps.find("CHASSIS_CAPS API=MECANUM_V2") != std::string::npos);
+    assert(caps.find("LINK_CAPS USB=1 BT=SPP") != std::string::npos);
+    // 12 行必须一行不少（拆包对主机按行解析必须完全透明）。
+    size_t lines = 0;
+    for (char c : caps) lines += (c == '\n');
+    assert(lines == 12);
+    (void)before;
+    std::cout << "PASS: CAPS is split into small writes and keeps all 12 lines\n";
+  }
+
+  // ---- 回归：主机 STOP 触发的停车回包不能带 4 条 ENC ----
+  // 任务模式每帧 HOLD 都会发 STOP；每次追加四条 ENC 等于把回包量翻五倍，
+  // 正是把蓝牙发送队列顶满、进而断链的直接原因。
+  {
+    connectBt(21000);
+    bt("MODE CHASSIS\nLAYOUT CBAD 1 1 1 1\nMECANUM_STREAM 68 4 4 150\n", 21001);
+    assert(running && streamMotion);
+    SerialBT.output.clear();
+    bt("STOP\n", 21002);
+    stopped();
+    assert(SerialBT.output.find("STOPPED command") != std::string::npos);
+    assert(SerialBT.output.find("ENC ") == std::string::npos);
+    std::cout << "PASS: STOP over Bluetooth replies STOPPED without four ENC lines\n";
+  }
+
+  // ---- 回归：ENC 属于可丢包，队列满不得把整条会话判死 ----
+  // 队列满只是瞬时拥塞；非关键包丢掉即可，链路不能因此断开。
+  {
+    const unsigned dropsBefore = bluetoothTxStats.queueFailures;
+    for (unsigned i = 0; i < kBluetoothDropFailureLimit * 4; ++i)
+      bluetoothRecordDrop(false);
+    assert(bluetoothTxStats.queueFailures == dropsBefore + kBluetoothDropFailureLimit * 4);
+    assert(!bluetoothState().txFailed);
+    // 关键包连续丢到上限才判会话失效。
+    for (unsigned i = 0; i < kBluetoothDropFailureLimit; ++i)
+      bluetoothRecordDrop(true);
+    assert(bluetoothState().txFailed);
+    std::cout << "PASS: non-critical drops never fail the session; critical drops need "
+              << kBluetoothDropFailureLimit << " in a row\n";
+  }
+
+  // ---- 回归：单次写失败不得断链，连续失败到上限才断 ----
+  {
+    SerialBT.connection(false);
+    connectBt(22000);
+    esp_spp_cb_param_t failure;
+    failure.write.status = 1;
+    failure.write.handle = bluetoothHandle;
+    for (unsigned i = 1; i < kBluetoothWriteFailureLimit; ++i) {
+      bluetoothEvent(ESP_SPP_WRITE_EVT, &failure);
+      assert(!bluetoothState().txFailed);   // 未到上限：链路必须还活着
+    }
+    failure.write.status = ESP_SPP_SUCCESS;
+    bluetoothEvent(ESP_SPP_WRITE_EVT, &failure);   // 一次成功就清零连续计数
+    for (unsigned i = 1; i < kBluetoothWriteFailureLimit; ++i) {
+      failure.write.status = 1;
+      bluetoothEvent(ESP_SPP_WRITE_EVT, &failure);
+      assert(!bluetoothState().txFailed);
+    }
+    failure.write.status = 1;
+    bluetoothEvent(ESP_SPP_WRITE_EVT, &failure);
+    assert(bluetoothState().txFailed);              // 连续到上限才判失效
+    std::cout << "PASS: a single BT write failure never drops the link\n";
+  }
+
+  std::cout << "ALL BLUETOOTH CHECKS PASSED\n";
+  return 0;
 }

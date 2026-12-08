@@ -33,6 +33,8 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+from daily_tools import saved_text
+
 IMAGE_SUFFIXES = (".jpg", ".jpeg", ".png", ".bmp")
 MIN_SIDE = 6
 HERE = Path(__file__).resolve().parent
@@ -274,7 +276,7 @@ def main() -> int:
             index = (index - 1) % len(files)
         elif key in (ord("s"), ord("S")):
             persist(force=True)
-            print("已保存")
+            print(saved_text("已保存"))
         elif key in (ord("z"), ord("Z")):
             if entry["boxes"]:
                 entry["boxes"].pop()
@@ -293,7 +295,7 @@ def main() -> int:
     print(summarize_store(store))
     if missing:
         print(f"还有 {len(missing)} 张未按 V 核对")
-    print(f"标注文件：{labels_path}")
+    print(saved_text(f"标注文件：{labels_path}"))
     return 0
 
 

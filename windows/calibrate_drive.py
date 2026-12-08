@@ -11,6 +11,7 @@ import cv2
 import numpy as np
 
 from chassis_link import ChassisError
+from daily_tools import saved_text
 from vision_status import show_status_title, vision_wait_reason
 
 
@@ -211,7 +212,7 @@ def save_obstacle_images(scene, marked, stage, log_dir):
         if not ok:
             raise OSError(f"无法编码 {path.name}")
         path.write_bytes(encoded.tobytes())
-        print(f"障碍排查图 {path}", flush=True)
+        print(saved_text(f"障碍排查图 {path}"), flush=True)
 
 
 class ObstacleGate:

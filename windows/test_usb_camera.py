@@ -4,7 +4,7 @@ from fractions import Fraction
 import socket
 import sys
 from pathlib import Path
-from subprocess import CompletedProcess
+from subprocess import CompletedProcess, DEVNULL, TimeoutExpired
 import tempfile
 import threading
 import unittest
@@ -38,6 +38,64 @@ def sample_stream():
 
 
 class CameraChecks(unittest.TestCase):
+    def test_close_waits_for_camera_session_cleanup(self):
+        cleaning = threading.Event()
+        finish_cleanup = threading.Event()
+        closed = threading.Event()
+
+        class FakeCamera:
+            def __init__(self):
+                self.stop = threading.Event()
+                self.error = None
+
+            def start(self):
+                self.stop.wait()
+
+            def close(self):
+                cleaning.set()
+                finish_cleanup.wait()
+
+        created = threading.Event()
+
+        def factory(_):
+            camera = FakeCamera()
+            created.set()
+            return camera
+
+        camera = RetryingCamera(factory)
+        camera.start()
+        self.addCleanup(camera.close)
+        self.addCleanup(finish_cleanup.set)
+        self.assertTrue(created.wait(2.))
+
+        def shutdown():
+            camera.close()
+            closed.set()
+
+        caller = threading.Thread(target=shutdown)
+        caller.start()
+        try:
+            self.assertTrue(cleaning.wait(2.))
+            self.assertFalse(closed.wait(1.1))
+        finally:
+            finish_cleanup.set()
+            caller.join(timeout=2.)
+        self.assertTrue(closed.is_set())
+
+    def test_adb_cleanup_has_no_pipes_and_attempts_both_commands_on_timeout(self):
+        camera = UsbCamera('.', serial='PHONE')
+        camera.port = 12345
+        camera.remote_file = '/data/local/tmp/scrcpy-vision-test.jar'
+        with patch('usb_camera.subprocess.run', side_effect=[
+                TimeoutExpired(['adb'], 3), CompletedProcess([], 0)]) as run:
+            camera.close()
+        self.assertEqual([call.args[0][1:] for call in run.call_args_list], [
+            ['-s', 'PHONE', 'forward', '--remove', 'tcp:12345'],
+            ['-s', 'PHONE', 'shell', 'rm', '-f', camera.remote_file],
+        ])
+        for call in run.call_args_list:
+            self.assertEqual(call.kwargs, dict(stdout=DEVNULL, stderr=DEVNULL, timeout=3))
+
     def test_retry_closes_previous_connection_and_keeps_frame_sequence(self):
         cameras = []
         recovery_reported = threading.Event()

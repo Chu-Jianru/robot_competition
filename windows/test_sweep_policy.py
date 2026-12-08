@@ -7,11 +7,11 @@ from unittest import mock
 from chassis_link import STREAM_SEND_MARGIN_S, wheel_pwm
 from run_task import SweepPolicy, can_start
 from sweep_policy import (BRUSH_HALF, BRUSH_REACH, CLUSTER_MAX_SPAN, CORNER_DUTY,
-                          DELIVER_SPAN, FOCUS_RETRY_LIMIT, LANE_MEMORY_MAX_S, LANE_MEMORY_S,
-                          MIN_WHEEL_PWM, NORTH, NORTH_PUSH_FINISH, NORTH_WALL_Y, OUTLINE,
-                          PUSH_ENTRY_TOLERANCE, PUSH_WALL_MARGIN, RECOVER_LIMIT, SHORT_LEASE_S,
+                          DELIVERY_MIN_Y, FENCE_INNER, FOCUS_RETRY_LIMIT, LANE_MEMORY_MAX_S, LANE_MEMORY_S,
+                          MIN_WHEEL_PWM, NORTH, NORTH_PUSH_FINISH, OUTLINE,
+                          PUSH_ENTRY_TOLERANCE, RECOVER_LIMIT, SHORT_LEASE_S,
                           TRAVEL_DUTY, TURN_DUTY, TURN_SWEEP_TOLERANCE, UNLOAD_CLEAR,
-                          UNLOAD_RETREAT, UNLOAD_TOLERANCE, WALL_LANES, WALL_WAYPOINT_TOLERANCE,
+                          UNLOAD_RETREAT, UNLOAD_TOLERANCE, WALL_PLAN_SCALE, WALL_WAYPOINT_TOLERANCE,
                           ZERO, Leg, Route, clamp_duty, cluster_priority, clusters,
                           estimate_motion, legal_duty, local, merge_collinear, transit_duty,
                           travel_cost, world, wrap)
@@ -100,12 +100,12 @@ class SweepPolicyTest(unittest.TestCase):
         p.progress_pose, p.progress_time = p.pose, 0.
         self.assertGreater(p.step(0.)[2], 0.)
         self.assertTrue(p.safe((.2, 0., 0.), 0.))
-        p.update(scene((.505, -.22, 0.), [], stamp=.1))
+        p.update(scene((.56, -.22, 0.), [], stamp=.1))
         self.assertFalse(p.safe((.2, 0., 0.), .1))
 
     def test_turn_near_red_blocks_is_allowed_but_wall_still_blocks_it(self):
         p = SweepPolicy()
-        p.update(scene((.50, -.25, NORTH), [(.05, -.14)]))
+        p.update(scene((.55, -.25, NORTH), [(.05, -.14)]))
         self.assertFalse(p.turn_clear(p.pose[:2], NORTH, math.pi, []))
         p.update(scene((.03, -.24, NORTH), [(.05, -.14)], stamp=.1))
         self.assertTrue(p.turn_clear(p.pose[:2], NORTH, 0., []))
@@ -119,7 +119,7 @@ class SweepPolicyTest(unittest.TestCase):
         p.update(scene((0., -.25, 0.), [(.12, -.25)]))
         self.assertTrue(p.transit_clear(p.pose[:2], (.25, -.25), 0., []))
         self.assertTrue(p.safe((.24, 0., 0.), 0.))
-        p.update(scene((.50, -.25, 0.), [], stamp=.1))
+        p.update(scene((.55, -.25, 0.), [], stamp=.1))
         self.assertFalse(p.safe((.24, 0., 0.), .1))
         self.assertTrue(p.safe((-.24, 0., 0.), .1))
 
@@ -132,7 +132,7 @@ class SweepPolicyTest(unittest.TestCase):
         p = SweepPolicy()
         p.update(scene((-.42, -.412, 0.), []))
         # 起步姿态本身没有越界，但转向途中四角会扫出约 12 mm（30° 附近）。
-        sweep = max(p.wall_violation((-.42, -.412, math.radians(d))) for d in range(0, 91, 5))
+        sweep = max(p.wall_violation((-.42, -.412, math.radians(d)), scale=1.) for d in range(0, 91, 5))
         self.assertGreater(sweep, .008)
         self.assertLess(sweep, TURN_SWEEP_TOLERANCE)
         self.assertTrue(p.turn_clear(p.pose[:2], 0., NORTH, ()))
@@ -143,7 +143,7 @@ class SweepPolicyTest(unittest.TestCase):
 
     def test_a_deep_boundary_violation_still_refuses_to_turn(self):
         p = SweepPolicy()
-        p.update(scene((-.50, -.52, 0.), []))
+        p.update(scene((-.55, -.52, 0.), []))
         self.assertGreater(p.wall_violation(p.pose), TURN_SWEEP_TOLERANCE)
         self.assertFalse(p.turn_clear(p.pose[:2], 0., NORTH, ()))
         self.assertFalse(p.safe((0., 0., 2.79), 0.))
@@ -155,18 +155,20 @@ class SweepPolicyTest(unittest.TestCase):
         却每 0.7 s 报一次「预测净空不足」。
         """
         p = SweepPolicy()
-        p.update(scene((-.47, -.36, -2.28), []))
+        p.update(scene((-.55, -.36, -2.28), []))
         velocity = estimate_motion((65, 2, 0))
         self.assertFalse(p.safe(velocity, 0.))                      # 0.25 s 预测
         self.assertTrue(p.safe(velocity, 0., horizon=.18))          # 实际租期内的行程
 
-    def test_walls_are_still_enforced_by_the_outline_model(self):
-        """关掉父类车心框后，边界仍由 OUTLINE 角点模型把关。"""
+    def test_translation_can_contact_the_fence_before_the_tag_limit(self):
         p = SweepPolicy()
-        p.update(scene((.50, -.25, 0.), []))
-        self.assertFalse(p.safe((.24, 0., 0.), 0.))                 # 朝侧墙
-        p.update(scene((-.50, -.25, 0.), [], stamp=.1))
-        self.assertTrue(p.safe((.24, 0., 0.), .1))                  # 离墙
+        p.update(scene((.52, -.25, 0.), []))
+        self.assertGreater(p.wall_violation((.55, -.25, 0.), scale=1.), 0.)
+        self.assertEqual(p.wall_violation((.55, -.25, 0.)), 0.)
+        self.assertTrue(p.safe((.24, 0., 0.), 0.))
+        p.update(scene((.55, -.25, 0.), [], stamp=.1))
+        self.assertFalse(p.safe((.24, 0., 0.), .1))
+        self.assertTrue(p.safe((-.24, 0., 0.), .1))
 
     def test_long_travel_never_crabs_sideways(self):
         """超过半个场地的长距离必须车头朝前：转不动就先短距离脱困，不许横着挪过去。"""
@@ -185,9 +187,9 @@ class SweepPolicyTest(unittest.TestCase):
     def test_a_short_leg_may_still_crab_when_turning_is_blocked(self):
         """短段转不动时允许蟹行兜底，不能因此把整条接近路线判死。"""
         p = SweepPolicy()
-        p.update(scene((.50, -.52, NORTH), []))
-        self.assertFalse(p.turn_clear(p.pose[:2], NORTH, 0., ()))
-        legs = p.path_legs(((.50, -.52), (.42, -.50)), 0., [], (.50, -.52))
+        p.update(scene((.55, -.42, NORTH), []))
+        self.assertFalse(p.turn_clear(p.pose[:2], NORTH, math.pi, ()))
+        legs = p.path_legs(((.55, -.42), (.42, -.42)), math.pi, [], (.55, -.42))
         self.assertIsNotNone(legs)
 
     def test_long_leg_gives_up_rather_than_crabbing(self):
@@ -292,15 +294,25 @@ class SweepPolicyTest(unittest.TestCase):
         self.assertAlmostEqual(abs(legs[-1].yaw), math.pi, places=3)   # 朝西正着走
 
     def test_the_previous_lane_stays_selected_when_benefits_are_equal(self):
-        """两次规划之间沿用同一条车道，否则每次重规划画面都跳到另一条线上。"""
         p = SweepPolicy()
         p.stage = 'clusters'
         p.update(scene((0., -.40, NORTH), [(-.30, -.14), (.30, -.14)]))
         options = sorted(p.push_candidates(p.pending(), NORTH, 0.), reverse=True)
-        self.assertNotEqual(options[0][2], options[-1][2])
-        p.last_key = options[-1][2]
+        first, other = [option for option in options if abs(abs(option[3][0]) - .30) < .001]
+        self.assertNotEqual(first[2], other[2])
+        p.last_key = other[2]
         sticky = sorted(p.push_candidates(p.pending(), NORTH, 0.), reverse=True)
         self.assertEqual(sticky[0][2], p.last_key)
+
+    def test_an_unchanged_last_target_cannot_trigger_endless_repositioning(self):
+        policy = SweepPolicy()
+        policy.stage = 'clusters'
+        policy.update(scene((.49, -.23, NORTH), [(.56, -.06)]))
+        policy.reposition_count = 2
+        policy.reposition_focus = ((.56, -.06),)
+        self.assertIsNone(policy.plan_reposition(20., policy.pending(), []))
+        policy.update(scene((.49, -.23, NORTH), [(.36, -.27)], stamp=20.))
+        self.assertIsNotNone(policy.plan_reposition(20., policy.pending(), []))
 
     def test_no_push_route_falls_back_to_reposition_instead_of_staying_still(self):
         """所有推送路线都选不出来时换站位，而不是原地不动。"""
@@ -402,7 +414,7 @@ class SweepPolicyTest(unittest.TestCase):
         """规划阶段不能被放宽：否则会规划出真的转不过去的路线。"""
         p = SweepPolicy()
         p.stage = 'clusters'
-        p.update(scene((.50, -.52, NORTH), []))
+        p.update(scene((.59, -.52, NORTH), []))
         # 明显越界时，即使放宽 1.5 倍也必须拒绝。
         self.assertFalse(p.turn_clear(p.pose[:2], NORTH, 0., (),
                                       tolerance=TURN_SWEEP_TOLERANCE * 1.5))
@@ -476,29 +488,36 @@ class SweepPolicyTest(unittest.TestCase):
             with self.subTest(yaw=yaw_deg):
                 self.assertEqual(p.reverse_unsafe((-65, 0, 0)), unsafe)
 
-    def test_a_finished_push_leaves_blocks_in_the_cavity(self):
-        """推送终点还在己方半区：物块被扫进车底腔里，要按载物约束走。"""
+    def test_a_finished_push_keeps_the_estimate_from_the_tag_crossing(self):
         p = SweepPolicy()
         p.stage = 'clusters'
-        p.update(scene((0., -.25, NORTH), [(0., -.17)]))
+        p.update(scene((0., -.26, NORTH), [(0., -.17)]))
         p.route = Route((Leg((0., -.08), NORTH, 'push'),), ('k',), 0, (), 2.)
         p.progress_pose, p.progress_time = p.pose, 0.
-        p.carrying, p.carry_count = False, 0
-        p.update(scene((0., -.07, NORTH), [(0., -.17)], stamp=.1))
+        p.raw_command(0.)
+        p.update(scene((0., -.22, NORTH), [], stamp=.1))
         p.raw_command(.1)
+        p.update(scene((0., -.16, NORTH), [], stamp=.2))
+        p.raw_command(.2)
+        p.update(scene((0., -.08, NORTH), [], stamp=.3))
+        p.raw_command(.3)
         self.assertTrue(p.carrying)
-        self.assertGreaterEqual(p.carry_count, 1)
+        self.assertEqual(p.carry_count, 1)
 
-    def test_a_push_past_the_seam_empties_the_cavity(self):
-        """推过中线：物块留在对方半区，储存腔按空处理。"""
+    def test_cargo_persists_past_the_seam_until_a_full_unload(self):
         p = SweepPolicy()
         p.stage = 'clusters'
-        p.update(scene((0., -.25, NORTH), [(0., -.17)]))
+        p.update(scene((0., .21, NORTH), [(0., .29)]))
         p.carrying, p.carry_count = True, 3
-        p.route = Route((Leg((0., .25), NORTH, 'push'),), ('k',), 0, (), 3.)
+        p.route = Route((Leg((0., .25), NORTH, 'push'), Leg((0., 0.), NORTH, 'retreat')),
+                        ('k',), 0, (), 3.)
         p.progress_pose, p.progress_time = p.pose, 0.
-        p.update(scene((0., .26, NORTH), [(0., -.17)], stamp=.1))
+        p.update(scene((0., .25, NORTH), [(0., .32)], stamp=.1))
         p.raw_command(.1)
+        self.assertTrue(p.carrying)
+        self.assertEqual(p.carry_count, 3)
+        p.update(scene((0., 0., NORTH), [(0., .32)], stamp=.2))
+        p.raw_command(.2)
         self.assertFalse(p.carrying)
         self.assertEqual(p.carry_count, 0)
 
@@ -531,55 +550,23 @@ class SweepPolicyTest(unittest.TestCase):
         self.assertGreater(push.point[1] + BRUSH_HALF, .44)
         self.assertGreater(push.point[1], .38)
         # 车心仍不得越界。
-        self.assertEqual(p.wall_violation((*push.point, NORTH)), 0.)
+        self.assertEqual(p.wall_violation((*push.point, NORTH), scale=0.), 0.)
 
-    def test_the_tag_ends_up_almost_touching_the_field_edge(self):
-        """推送终点要让 tag（车心）几乎贴到场地边缘，不是「留够余量就完事」。
-
-        这条单独锁住**深度本身**：上面那条用例引用的是常量，常量被改小它也跟着
-        变小、照样通过。`wall_violation` 里 `y - .505` 限制的是车心，所以车心可以
-        一直压到 +0.505；只留 5 mm 控制误差取 +0.500。滚刷前沿到 +0.567、车体角点
-        最北到 +0.558，距围栏内沿 0.594 还有 36 mm，不会顶栏。
-        """
-        self.assertGreaterEqual(NORTH_PUSH_FINISH, .495)
-        self.assertLessEqual(NORTH_PUSH_FINISH, .505)
-        # 车体角点最北处仍要在围栏内沿以内。
-        north = max(world(forward, left, NORTH)[1] for forward, left in OUTLINE)
-        self.assertLess(NORTH_PUSH_FINISH + north, .594)
-        # 且确实比「留 36 mm 余量 + 扣掉刷前伸」的旧算法深了 9 cm 以上
-        # （旧算法 NORTH_WALL_Y - PUSH_WALL_MARGIN - BRUSH_REACH = +0.402）。
-        old = NORTH_WALL_Y - PUSH_WALL_MARGIN - BRUSH_REACH
-        self.assertGreater(NORTH_PUSH_FINISH, old + .05)
-
-    def test_the_actual_stop_point_matches_the_planned_endpoint(self):
-        """推送段真正停车的地方必须就是规划终点，不能提前停在别处。
-
-        2026-12-01 的教训：`NORTH_PUSH_FINISH` 从 +0.402 改到 +0.500 后，规划、
-        边界扫描和「终点深度」用例全部通过，**实车却一步没多走**——因为推送段
-        的停车判据是「物块顶到墙」`pile_clearance() <= .008`，而它把
-        `NORTH_WALL_Y`（.505，限制的是**车心**）当成了物块前沿该顶到的位置，
-        反解出的停车点是 +0.469。终点改了 3.1 cm，行为一点没变。
-
-        这条用例直接扫一遍「车往前推、物块顶在刷前」的过程，找出第一次判停的
-        车心位置，断言它和规划终点一致（±1 cm，给离散采样留余量）。
-        """
+    def test_north_endpoint_follows_the_observed_ground_edge_and_seam(self):
+        self.assertEqual(WALL_PLAN_SCALE, .50)
+        self.assertAlmostEqual(NORTH_PUSH_FINISH, FENCE_INNER - .005)
         p = SweepPolicy()
         p.stage = 'clusters'
+        p.update(scene((.24, -.32, NORTH), [(.24, -.18)], seam_bias=.013)
+                 | {'opponent_wall_ground': .592, 'opponent_wall_slope': .02})
+        push = next(leg for leg in p.plan(0.).legs if leg.mode == 'push')
+        self.assertAlmostEqual(push.point[1], .592 + .02 * push.point[0] - .013 - .005)
+
+    def test_hidden_blocks_do_not_create_a_fake_pile_at_the_north_wall(self):
+        p = SweepPolicy()
+        p.update(scene((0., .52, NORTH), []))
         push = Leg((0., NORTH_PUSH_FINISH), NORTH, 'push')
-        stop_at = None
-        car = .40
-        while car <= NORTH_PUSH_FINISH + .01:
-            # 物块被刷子顶住：中心在刷前伸之外再半个块。
-            block_y = car + BRUSH_REACH + .01
-            p.update(scene((0., car, NORTH), [(0., block_y)], stamp=car))
-            if p.pile_clearance(push) <= .008:
-                stop_at = car
-                break
-            car += .0025
-        self.assertIsNotNone(stop_at, '整段推送都没触发停车判据')
-        self.assertAlmostEqual(stop_at, NORTH_PUSH_FINISH, delta=.01)
-        # 顺带锁住「物块前沿确实到了围栏内沿附近」，这是贴边的实质。
-        self.assertGreater(stop_at + BRUSH_REACH + .02, .57)
+        self.assertEqual(p.pile_clearance(push), math.inf)
 
     def test_the_push_stops_once_the_block_train_touches_the_north_wall(self):
         """物块顶到**围栏内沿**就停，不许继续往前顶（否则只会把物块压进围栏）。
@@ -690,7 +677,7 @@ class SweepPolicyTest(unittest.TestCase):
         """
         p = SweepPolicy()
         p.carrying = True
-        y = NORTH_WALL_Y - DELIVER_SPAN - .025         # +.30：已在窗口之外
+        y = DELIVERY_MIN_Y - .025         # +.30：已在窗口之外
         p.update(scene((0., y, NORTH), []))
         self.assertFalse(p.delivering())
         p.route = Route(legs=(Leg((0., NORTH_PUSH_FINISH), NORTH, 'push'),
@@ -759,20 +746,24 @@ class SweepPolicyTest(unittest.TestCase):
         self.assertEqual(p.progress_time, 3.)
         # 7 s 内毫无进度：先原地脱困，路线保留。
         self.assertGreater(p.raw_command(6.)[0], 0.)
-        duty = p.raw_command(10.2)
-        self.assertNotEqual(duty, ZERO)
-        self.assertIsNotNone(p.route)
+        pose = p.pose
+        blocks = [(0., -.16)]
+        p.update(scene(pose, blocks, stamp=10.2))
+        self.assertGreater(p.raw_command(10.2)[2], 0)
         self.assertEqual(p.recover_count, 1)
-        # 连续脱困 RECOVER_LIMIT 次仍然不动，才丢弃这条路线。
-        for at in (17.3, 24.4):
-            p.raw_command(at)
-            self.assertIsNotNone(p.route)
+        self.assertEqual(p.raw_command(10.35), ZERO)
+        p.update(scene(pose, blocks, stamp=10.4))
+        self.assertLess(p.raw_command(10.4)[2], 0)
+        p.update(scene(pose, blocks, stamp=10.6))
+        self.assertGreater(p.raw_command(10.6)[2], 0)
         self.assertEqual(p.recover_count, RECOVER_LIMIT)
-        self.assertEqual(p.raw_command(31.5), ZERO)
+        p.update(scene(pose, blocks, stamp=10.8))
+        self.assertEqual(p.raw_command(10.8), ZERO)
         self.assertIsNone(p.route)
 
     def test_stale_pose_and_match_timeout_stop_an_active_route(self):
         p = SynchronousSweep(duration=1.)
+        p.stage = 'clusters'
         data = scene((.1, -.30, 0.), [(-.3, -.14), (-.22, -.14)])
         p.update(data)
         p.step(0.)
@@ -811,7 +802,7 @@ class SweepPolicyTest(unittest.TestCase):
                     # 会按实际横向分布选车道（旧实现只给贴墙车道，于是剩下的块
                     # 一散开就「当前无可达推送路线」，连续 3 次把本阶段跳过）。
                     # 这里只要求车道落在场内、且确实覆盖到红块。
-                    self.assertLess(abs(pose[0]), .52)
+                    self.assertLess(abs(pose[0]), FENCE_INNER)
                     projected_lane = [local(x - pose[0], y - pose[1], pose[2])[1]
                                       for x, y in blocks]
                     self.assertTrue(any(abs(lane) < BRUSH_HALF for lane in projected_lane))
@@ -825,9 +816,9 @@ class SweepPolicyTest(unittest.TestCase):
                     blocks[i] = (blocks[i][0] + dx, blocks[i][1] + dy)
                     reach = max(reach, forward + .024)
             pose = (pose[0] + dx, pose[1] + dy, wrap(pose[2] + wz * drive_time))
-            if all(y > .04 for _, y in blocks):
+            if all(y > .38 for _, y in blocks):
                 break
-        self.assertEqual(pushes, ['opening_push', 'wall_push', 'clusters_push'])
+        self.assertEqual(pushes, ['wall_push', 'clusters_push'])
         # 推送必须真的把物块送到**对方半区靠墙的底部**，不能只推到半区中间。
         # 判定用「多数物块越过了对方半区中段（y > +0.30）」：剩下的一两块可能
         # 被推到侧墙极限位置、需要换站位再追，那属于下一轮的事。
@@ -863,20 +854,14 @@ class LegalDutyTest(unittest.TestCase):
                                      f'{note} 四轮超上限: {duty} -> {wheel_pwm(*duty)}')
 
     def test_the_recovery_command_satisfies_both_mixing_limits(self):
-        """脱困指令：不能把后退和转向叠在一起（叠加后和 127、四轮 -122）。"""
         p = SweepPolicy()
-        for pushing in (True, False):
-            for count in range(4):
-                p.recover_count = count
-                p.carrying = False
-                with self.subTest(pushing=pushing, count=count):
-                    self.assert_legal(p.recovery_duty(pushing), 'recovery')
-        # 载物时后退被拦，退化成纯转身，同样合法。
         p.carrying = True
         p.update(scene((0., -.20, NORTH), []))
-        for count in range(2):
-            p.recover_count = count
-            self.assert_legal(p.recovery_duty(True), 'recovery-carrying')
+        for index in range(RECOVER_LIMIT):
+            duty = p.start_recovery(index * .2)
+            self.assertEqual(duty[:2], (0, 0))
+            self.assertEqual(duty[2], MIN_WHEEL_PWM if index % 2 == 0 else -MIN_WHEEL_PWM)
+            self.assert_legal(duty, 'recovery-carrying')
 
     def test_clamp_turns_a_correction_amount_into_a_movable_command(self):
         """`(0, 0, 3)` 这种纠偏量不能直接当指令发，否则四轮只有 ±3。"""
@@ -1050,121 +1035,622 @@ class LaneCoverageTest(unittest.TestCase):
             span = max(b.x for b in group) - min(b.x for b in group)
             self.assertLessEqual(span, CLUSTER_MAX_SPAN + .05)
 
-    def test_the_lane_does_not_run_through_the_gap_between_two_rows(self):
-        """两排各 4 块时，推送车道要落在块群覆盖范围内，而不是贴缝走。"""
+    def test_the_lane_centers_a_tight_pile(self):
+        p = SweepPolicy()
+        p.stage = 'clusters'
+        p.update(scene((0., -.45, NORTH),
+                       [(-.015, -.20), (0., -.23), (.015, -.20), (0., -.27)]))
+        best = max(p.push_candidates(p.pending(), NORTH, 0.))
+        self.assertAlmostEqual(best[3][0], 0., delta=.010)
+        self.assertEqual(best[1], 4)
+
+    def test_a_single_off_centre_block_still_uses_its_own_centre(self):
+        """单块时形心就是它自己，车道要正对它。"""
+        p = SweepPolicy()
+        p.stage = 'clusters'
+        p.update(scene((0., -.45, NORTH), [(.05, -.20)]))
+        options = sorted(p.push_candidates(p.pending(), NORTH, 0.), reverse=True)
+        lane = -options[0][3][0]
+        self.assertLess(abs(lane - -.05), .002, f'单块偏右时车道 left={lane:+.4f}')
+
+    def test_two_separate_piles_get_their_own_centroids_not_the_gap(self):
+        """两小堆必须各取各的形心，不能对全部块一起平均。
+
+        全部块一起取平均时，形心会落在两堆之间的**空档**上：实测「两小堆并排」
+        的全体平均离每一块都有 115–135 mm，一块都覆盖不到。`clusters()` 早就把
+        它们正确地分成了两组，按组分才干净。
+        """
+        points = [(-.30, -.20), (-.28, -.20), (-.05, -.22), (-.03, -.20)]
+        p = SweepPolicy()
+        p.stage = 'clusters'
+        p.update(scene((0., -.45, NORTH), points))
+        piles = clusters(p.pending())
+        self.assertEqual(2, len(piles), '两小堆应分成两组')
+        centroids = [sum(local(b.x, b.y, NORTH)[1] for b in pile) / len(pile)
+                     for pile in piles]
+        # 全体平均（错误做法）会落在两堆之间，离每个按堆取的形心都很远。
+        overall = sum(local(b.x, b.y, NORTH)[1] for b in p.pending()) / len(p.pending())
+        for value in centroids:
+            self.assertGreater(abs(value - overall), .05,
+                               f'按堆取的形心 {value:+.3f} 不该等于全体平均 {overall:+.3f}')
+        # 每一堆的形心都能覆盖该堆全部块。
+        for pile, value in zip(piles, centroids):
+            covered = [b for b in pile
+                       if abs(local(b.x, b.y, NORTH)[1] - value) <= BRUSH_HALF + b.hy]
+            self.assertEqual(len(pile), len(covered),
+                             f'形心 {value:+.3f} 没覆盖该堆全部 {len(pile)} 块')
+
+    def test_wide_group_prefers_centering_some_blocks_over_grazing_all(self):
         blocks = [(-.30, -.20), (-.20, -.20), (-.10, -.20), (0., -.20),
                   (-.30, -.28), (-.20, -.28), (-.10, -.28), (0., -.28)]
         p = SweepPolicy()
         p.stage = 'clusters'
         p.update(scene((0., -.45, NORTH), blocks))
         route = p.plan(0.)
-        self.assertIsNotNone(route)
         push = next(leg for leg in route.legs if leg.mode == 'push')
-        lane = push.point[0]
-        # 车道必须真的罩住不止一块（旧实现只罩 2/8）。
-        covered = [b for b in p.pending() if abs(b.x - lane) < BRUSH_HALF + b.hx]
-        self.assertGreaterEqual(len(covered), 3,
-                                f'车道 x={lane:+.3f} 只覆盖 {len(covered)}/8 块')
-        # 而且车道要落在物块群的 x 范围内，不能偏到外面去。
-        self.assertLessEqual(min(b.x for b in p.pending()) - .02, lane)
-        self.assertGreaterEqual(max(b.x for b in p.pending()) + .02, lane)
+        self.assertLess(min(abs(x - push.point[0]) for x, _ in blocks), .002)
+        self.assertGreaterEqual(route.count, 1)
 
-    def test_a_wide_lane_beats_a_narrow_gap_lane(self):
-        """覆盖多的车道要赢过「位置近但只擦到两块」的窄缝车道。"""
-        blocks = [(-.30, -.20), (-.20, -.20), (-.10, -.20), (0., -.20),
-                  (-.30, -.28), (-.20, -.28), (-.10, -.28), (0., -.28)]
+    def test_planning_penalizes_other_blocks_in_the_wheel_paths(self):
         p = SweepPolicy()
         p.stage = 'clusters'
-        p.update(scene((0., -.45, NORTH), blocks))
-        options = sorted(p.push_candidates(p.pending(), NORTH, 0.), reverse=True)
-        best_lane = options[0][3][0]
-        covered = [b for b in p.pending() if abs(b.x - best_lane) < BRUSH_HALF + b.hx]
-        self.assertGreaterEqual(len(covered), 3, f'首选车道只覆盖 {len(covered)} 块')
+        p.update(scene((0., -.45, NORTH), [(-.20, -.20), (.20, -.20), (.13, .05)]))
+        best = max(p.push_candidates(p.pending(), NORTH, 0.))
+        self.assertAlmostEqual(best[3][0], -.20, delta=.002)
 
-    def test_a_block_collected_under_the_chassis_still_counts_as_pushing(self):
-        """物块被收进车底腔后看不见了，但那正是推送成功的中间状态。
 
-        车底是球门状储存腔、前方没有挡板。物块被推进去之后就落到车体投影
-        下方（`forward` 变成负数），相机从上方**看不到它**。
+class WallContactTest(unittest.TestCase):
+    def test_plans_a_normal_north_push_close_to_either_side_wall(self):
+        for side in (-1, 1):
+            with self.subTest(side=side):
+                p = SweepPolicy()
+                p.stage = 'clusters'
+                p.update(scene((0., -.35, NORTH), [(side * .57, -.16)]))
+                route = p.plan(0.)
+                push = next(leg for leg in route.legs if leg.mode == 'push')
+                self.assertEqual(push.yaw, NORTH)
+                self.assertGreater(side * push.point[0], .53)
+                self.assertEqual(p.wall_violation((*push.point, push.yaw), scale=0.), 0.)
 
-        2026-12-01 09:01 那局的直接证据：
+    def test_contact_accepts_normal_error_then_drives_along_the_wall(self):
+        cases = (
+            (0,  .517,  .561,  1),
+            (0, -.439, -.511, -1),
+            (1,  .491,  .540,  1),
+            (1, -.517, -.550, -1),
+        )
+        for axis, contact, goal, sign in cases:
+            with self.subTest(axis=axis, sign=sign):
+                p = SweepPolicy()
+                position, entry, along = [0., 0.], [0., 0.], [0., 0.]
+                position[axis], entry[axis], along[axis] = contact, goal, goal
+                along[1 - axis] = .20
+                p.update(scene((*position, 0.), []))
+                p.route = Route((Leg(tuple(entry), 0., 'transit'),
+                                 Leg(tuple(along), 0., 'transit')), ('wall',), 0, (), 0.)
+                p.progress_pose, p.progress_time = p.pose, 0.
+                self.assertGreater(p.step(0.)[axis] * sign, 0.)
+                self.assertTrue(p.short_motion)
+                self.assertGreater(p.step(.20)[axis] * sign, 0.)
+                self.assertEqual(p.leg_index, 0)
+                p.update(scene((*position, 0.), [], stamp=.20))
+                self.assertEqual(p.step(.20), ZERO)
+                self.assertEqual(p.leg_index, 1)
+                self.assertEqual(p.route.legs[1].point[axis], contact)
+                p.update(scene((*position, 0.), [], stamp=.25))
+                duty = p.step(.25)
+                self.assertEqual(duty[axis], 0)
+                self.assertGreater(duty[1 - axis], 0.)
 
-            262.40s clusters_push  blocks=4  pwm=(66,-3,-3)   ← 正在推
-            262.90s clusters_push  blocks=1                   ← 骤降 3 块
-            263.10s observe        刷前无物块，已越过目标块    ← 立刻 abort
-
-        旧判据要求 `forward >= -1 cm`，物块一进腔就判「刷前无块」、丢弃整条
-        路线，`retreat` 全程 0 次。现在允许后伸到车体投影内（-16 cm）。
-        """
+    def test_diagonal_leg_continues_along_wall_when_its_normal_motion_stops(self):
         p = SweepPolicy()
-        leg = Leg((0., NORTH_PUSH_FINISH), NORTH, 'push')
-        car_y = .28
-        # 腔口到腔底（forward -3 ~ -13 cm）：都必须判「有块」。
-        for blk_y in (.25, .20, .15):
-            with self.subTest(blk_y=blk_y):
-                p.update(scene((0., car_y, NORTH), [(0., blk_y)]))
-                forward = local(0., blk_y - car_y, NORTH)[0]
-                self.assertLess(forward, 0., '这个用例要求物块落在车心后方')
-                self.assertTrue(
-                    p.blocks_in_front(leg, reach=.25, lateral=.18, behind=.16),
-                    f'物块在车底腔（forward={forward:+.3f}）时被判「刷前无块」')
+        p.update(scene((.52, -.24, 0.), []))
+        p.route = Route((Leg((.561, -.17), 0., 'transit'),), ('wall',), 0, (), 0.)
+        p.progress_pose, p.progress_time = p.pose, 0.
+        p.step(0.)
+        p.update(scene((.52, -.23, 0.), [], stamp=.20))
+        duty = p.step(.20)
+        self.assertIsNotNone(p.route)
+        self.assertEqual(p.route.legs[0].point, (.52, -.17))
+        self.assertEqual(duty[0], 0)
+        self.assertGreater(duty[1], 0)
 
-    def test_a_block_well_behind_the_car_is_not_counted(self):
-        """车已经远远推过去、物块落在身后超出车体时，仍要判「无块」。"""
+    def test_keeps_the_wall_route_after_rebasing_to_the_measured_tag_lane(self):
+        p = SynchronousSweep()
+        p.stage = 'clusters'
+        target = (-.57, -.16)
+        other = (.31, -.16)
+        p.update(scene((-.49, -.29, NORTH), [target, other]))
+        p.route = Route((Leg((-.541, -.29), NORTH, 'transit'),
+                         Leg((-.541, .56), NORTH, 'push')), ('wall',), 0, (target,), 1.)
+        p.progress_pose, p.progress_time = p.pose, 0.
+        p.step(0.)
+        for stamp in (.17, .34):
+            p.update(scene((-.49, -.29, NORTH), [target, other], stamp))
+            p.step(stamp)
+        push = p.route.legs[p.leg_index]
+        self.assertEqual(push.mode, 'push')
+        self.assertAlmostEqual(push.point[0], -.49)
+
+        for stamp, y in ((.51, -.27), (.68, -.24), (.85, -.20)):
+            p.update(scene((-.49, y, NORTH), [target, other], stamp))
+            self.assertGreater(p.step(stamp)[0], 0.)
+            self.assertEqual(p.route.key, ('wall',))
+            self.assertEqual(p.occluded_count, 0)
+
+        # Still abandon the lane if the last wall target falls behind the car.
+        for stamp in (1.02, 1.19):
+            p.update(scene((-.49, -.13, NORTH), [target, other], stamp))
+            self.assertEqual(p.step(stamp), ZERO)
+        self.assertIsNone(p.route)
+        self.assertIn(('wall',), p.failures)
+
+    def test_stalled_in_the_middle_does_not_count_as_fence_contact(self):
         p = SweepPolicy()
-        leg = Leg((0., NORTH_PUSH_FINISH), NORTH, 'push')
-        for blk_y in (.10, .05):
-            with self.subTest(blk_y=blk_y):
-                p.update(scene((0., .28, NORTH), [(0., blk_y)]))
-                forward = local(0., blk_y - .28, NORTH)[0]
-                self.assertLess(forward, -.16)
-                self.assertFalse(
-                    p.blocks_in_front(leg, reach=.25, lateral=.18, behind=.16))
+        p.update(scene((0., -.25, 0.), []))
+        p.route = Route((Leg((.561, -.25), 0., 'transit'),), ('wall',), 0, (), 0.)
+        p.progress_pose, p.progress_time = p.pose, 0.
+        self.assertGreater(p.step(0.)[0], 0.)
+        p.update(scene((0., -.25, 0.), [], stamp=.20))
+        self.assertGreater(p.step(.20)[0], 0.)
+        self.assertIsNotNone(p.route)
 
-    def test_a_block_that_slides_ahead_during_the_push_is_still_detected(self):
-        """物块被推着滑到车前面时，不能因此判「刷前无块」而丢弃路线。
-
-        2026-12-01 09:01 那局：`blocks_in_front` 的 forward 窗口上限是
-        reach + hx = 11 + 1 = **12 cm**，而推送速度 292 mm/s、帧间隔 172 ms，
-        一帧就差 50 mm，物块很容易领先超过 12 cm。一旦超出就判「刷前无物块」，
-        整条路线被丢弃——这是「刚推过分界线就换路线、粉色段永不执行」的
-        直接原因。日志里 `retreat` 一次都没出现、该判据触发 38 次。
-        """
-        p = SweepPolicy()
-        leg = Leg((0., NORTH_PUSH_FINISH), NORTH, 'push')
-        car_y = .20
-        # 物块领先 6 / 12 / 16 / 20 / 24 cm：都必须判「有块」。
-        for gap in (.06, .12, .16, .20, .24):
-            with self.subTest(gap=gap):
-                p.update(scene((0., car_y, NORTH), [(0., car_y + gap)]))
-                self.assertTrue(p.blocks_in_front(leg, reach=.25, lateral=.18),
-                                f'物块领先 {gap*100:.0f}cm 时被判「刷前无块」')
-
-    def test_a_block_behind_the_car_still_counts_as_pushing_air(self):
-        """车真的越过物块时（物块在车后方），放宽 reach 也不能误判成「有块」。"""
-        p = SweepPolicy()
-        leg = Leg((0., NORTH_PUSH_FINISH), NORTH, 'push')
-        for blk_y in (.15, .10, .05):
-            with self.subTest(blk_y=blk_y):
-                p.update(scene((0., .20, NORTH), [(0., blk_y)]))
-                self.assertFalse(p.blocks_in_front(leg, reach=.25, lateral=.18))
-
-    def test_a_block_that_drifts_sideways_does_not_cancel_the_push(self):
-        """物块被推着左右散开时，不能因此误判「刷前无块」而丢弃路线。
-
-        08:05 那局这条判据触发了 38 次，每次都丢掉路线重规划，
-        粉色退出段永远轮不到。
-        """
+    def test_north_push_gets_past_the_old_tag_limit_and_unloads_from_contact(self):
         p = SweepPolicy()
         p.stage = 'clusters'
-        # 车在推，最近的块横向偏出刷宽但在 18 cm 内。
-        p.update(scene((0., -.10, NORTH), [(.13, -.02)]))
-        leg = Leg((0., NORTH_PUSH_FINISH), NORTH, 'push')
-        self.assertFalse(p.blocks_in_front(leg))                  # 严格刷宽判「没有」
-        self.assertTrue(p.blocks_in_front(leg, lateral=.18))      # 放宽后判「有」
-        # 但车真的越过物块（块在车后方）时，放宽也救不回来。
-        p.update(scene((0., .10, NORTH), [(0., -.05)], stamp=.5))
-        self.assertFalse(p.blocks_in_front(leg, lateral=.18))
+        p.update(scene((0., .529, NORTH), [(0., .56)]))
+        p.route = Route((Leg((0., NORTH_PUSH_FINISH), NORTH, 'push'),
+                         Leg((0., NORTH_PUSH_FINISH - UNLOAD_RETREAT), NORTH, 'retreat')),
+                        ('wall',), 0, (), 1.)
+        p.progress_pose, p.progress_time = p.pose, 0.
+        self.assertGreater(p.step(0.)[0], 0.)
+        p.update(scene((0., .529, NORTH), [(0., .56)], stamp=.20))
+        self.assertEqual(p.step(.20), ZERO)
+        self.assertEqual(p.leg_index, 1)
+        self.assertAlmostEqual(p.route.legs[1].point[1], .529 - UNLOAD_RETREAT)
+        self.assertLess(p.step(.21)[0], 0.)
+
+    def test_north_push_uses_a_bounded_final_pulse_instead_of_early_unload(self):
+        p = SweepPolicy()
+        p.stage = 'clusters'
+        p.update(scene((0., .551, NORTH), [(0., .570)]))
+        p.route = Route((Leg((0., NORTH_PUSH_FINISH), NORTH, 'push'),
+                         Leg((0., NORTH_PUSH_FINISH - UNLOAD_RETREAT), NORTH, 'retreat')),
+                        ('wall',), 0, (), 1.)
+        p.progress_pose, p.progress_time = p.pose, 0.
+        self.assertGreater(p.step(0.)[0], 0.)
+        self.assertTrue(p.wall_pulse)
+        self.assertEqual(p.leg_index, 0)
+        p.update(scene((0., .551, NORTH), [(0., .570)], stamp=.2))
+        self.assertEqual(p.step(.2), ZERO)
+        self.assertTrue(p.unloading())
+        self.assertAlmostEqual(p.route.legs[1].point[1], .551 - UNLOAD_RETREAT)
+
+
+class OpeningAndWaypointTest(unittest.TestCase):
+    def test_opening_push_does_not_reverse_its_turn_on_an_unsettled_frame(self):
+        p = SweepPolicy()
+        blocks = [(.18, .12), (.30, .12)]
+        p.update(scene((0., .12, -.22), blocks))
+        p.route = Route((Leg((.44, .12), 0., 'push'),), ('row',), 1, (), 2.)
+        p.progress_pose, p.progress_time = p.pose, 0.
+
+        first = p.step(0.)
+        self.assertEqual(first, (0, 0, MIN_WHEEL_PWM))
+        self.assertTrue(p.wall_pulse)
+        cutoff = p.turn_pulse_until
+        self.assertEqual(p.step(.05), first)
+        self.assertEqual(p.turn_pulse_until, cutoff)
+
+        # A frame arriving after cutoff was still taken while the car was turning.
+        p.update(scene((0., .12, .23), blocks, .10))
+        self.assertEqual(p.step(.18), ZERO)
+        self.assertFalse(p.safe(estimate_motion((MIN_WHEEL_PWM, 0, 0)), .18))
+        p.update(scene((0., .12, .15), blocks, .18))
+        drive = p.step(.28)
+        self.assertGreater(drive[0], 0)
+        self.assertLessEqual(abs(drive[1]), 12)
+        self.assertIsNone(p.turn_pulse_until)
+
+    def test_opening_push_stops_before_sweeping_a_row_with_a_wheel(self):
+        p = SweepPolicy()
+        p.update(scene((0., .17, 0.), [(.18, .12), (.30, .12)]))
+        p.route = Route((Leg((.44, .12), 0., 'push'),), ('row',), 1, (), 2.)
+        p.progress_pose, p.progress_time = p.pose, 0.
+        self.assertEqual(p.step(0.), ZERO)
+        self.assertIsNone(p.route)
+        self.assertIn('横推偏离车道', p.reason)
+
+    def test_opening_aligns_before_driving_toward_its_first_waypoint(self):
+        p = SweepPolicy()
+        p.update(scene((0., -.40, 0.), [(0., .12)]))
+        p.route = p.plan(0.)
+        self.assertIsNotNone(p.route)
+        turn, transit = p.route.legs[:2]
+        self.assertEqual((turn.mode, transit.mode), ('turn', 'transit'))
+        self.assertTrue(transit.forward_only)
+        self.assertAlmostEqual(transit.yaw, math.atan2(transit.point[1] - p.pose[1],
+                                                      transit.point[0] - p.pose[0]))
+        p.progress_pose, p.progress_time = p.pose, 0.
+        first = p.step(0.)
+        self.assertEqual(first[:2], (0, 0))
+        self.assertNotEqual(first[2], 0)
+        self.assertEqual(p.leg_index, 0)
+        # Even if the turn was marked complete, an observed drift must block drive.
+        p.leg_index = 1
+        p.update(scene((0., -.40, transit.yaw - .65), [(0., .12)], .17))
+        correction = p.step(.17)
+        self.assertEqual(correction[:2], (0, 0))
+        self.assertGreater(correction[2], 0)
+        self.assertFalse(p.safe(estimate_motion((MIN_WHEEL_PWM, 0, 0)), .17))
+        p.update(scene((0., -.40, transit.yaw - .09), [(0., .12)], .34))
+        self.assertEqual(p.step(.34), ZERO)
+        p.update(scene((0., -.40, transit.yaw - .09), [(0., .12)], .51))
+        self.assertGreater(p.step(.51)[0], 0)
+
+    def test_already_facing_centered_opponent_row_skips_side_entry(self):
+        p = SweepPolicy()
+        p.update(scene((.28, .11, math.pi), [(.02, .11), (.10, .11), (-.10, .10)]))
+        p.route = p.plan(0.)
+        self.assertEqual([leg.mode for leg in p.route.legs], ['push', 'retreat'])
+        self.assertAlmostEqual(p.route.legs[0].point[1], .11)
+        self.assertEqual(p.route.count, 3)
+        p.progress_pose, p.progress_time = p.pose, 0.
+        self.assertGreater(p.step(0.)[0], 0)
+
+    def test_opening_collects_then_pivots_and_pushes_with_inferred_cargo(self):
+        p = SweepPolicy()
+        p.update(scene((0., -.05, NORTH), [(0., .05)]))
+        p.route = p.plan(0.)
+        self.assertEqual([leg.mode for leg in p.route.legs], ['collect', 'turn', 'push', 'retreat'])
+        p.progress_pose, p.progress_time = p.pose, 0.
+        self.assertGreater(p.step(0.)[0], 0)
+        p.update(scene((0., -.01, NORTH), [], .17))
+        self.assertGreater(p.step(.17)[0], 0)
+        p.update(scene((0., .09, NORTH), [], .34))
+        self.assertEqual(p.step(.34), ZERO)
+        self.assertEqual(p.carry_count, 1)
+        self.assertEqual(p.leg_index, 1)
+        self.assertEqual(p.route.legs[1].point, p.pose[:2])
+        self.assertAlmostEqual(p.route.legs[2].point[1], p.pose[1])
+        yaw = p.route.legs[1].yaw
+        pivot = p.step(.35)
+        self.assertEqual(pivot[:2], (0, 0))
+        self.assertNotEqual(pivot[2], 0)
+        p.update(scene((0., .09, yaw), [], .51))
+        self.assertEqual(p.step(.51), ZERO)
+        self.assertEqual(p.leg_index, 1)
+        p.update(scene((0., .09, yaw), [], .68))
+        self.assertEqual(p.step(.68), ZERO)
+        self.assertGreater(p.step(.69)[0], 0)
+
+    def test_opening_aims_at_a_block_just_outside_its_initial_wheel_gap(self):
+        p = SweepPolicy()
+        blocks = [(.035, .065)]
+        p.update(scene((0., -.05, NORTH), blocks))
+        p.route = p.plan(0.)
+        self.assertIsNotNone(p.route)
+        collect = p.route.legs[0]
+        self.assertEqual(collect.mode, 'collect')
+        self.assertAlmostEqual(collect.yaw, math.atan2(.115, .035))
+        p.progress_pose, p.progress_time = p.pose, 0.
+        self.assertEqual(p.step(0.), (0, 0, -MIN_WHEEL_PWM))
+        p.update(scene((0., -.05, collect.yaw), blocks, .18))
+        self.assertEqual(p.step(.24), (MIN_WHEEL_PWM, 0, 0))
+
+    def test_opening_stops_at_collect_waypoint_when_block_slips_sideways(self):
+        p = SweepPolicy()
+        p.update(scene((0., -.05, NORTH), [(0., .05)]))
+        p.route = p.plan(0.)
+        p.progress_pose, p.progress_time = p.pose, 0.
+        p.step(0.)
+        for stamp in (.17, .34):
+            p.update(scene((0., .09, NORTH), [(.075, .05)], stamp))
+            self.assertEqual(p.step(stamp), ZERO)
+        self.assertFalse(p.carrying)
+        self.assertIsNone(p.route)
+
+    def test_opening_waits_for_side_contact_before_crossing_the_seam(self):
+        p = SweepPolicy()
+        p.update(scene((-.46, -.30, NORTH), []))
+        edge = p.side_edge(-1)
+        p.route = Route((Leg((edge, -.30), NORTH, 'transit', edge=-1),
+                         Leg((edge, .09), NORTH, 'transit'),
+                         Leg((-.46, .09), 0., 'turn')), ('edge',), 0, (), 1.)
+        p.progress_pose, p.progress_time = p.pose, 0.
+        for stamp, x in ((0., -.46), (.20, -.46), (.35, -.49)):
+            p.update(scene((x, -.30, NORTH), [], stamp))
+            duty = p.step(stamp)
+            self.assertEqual(duty[:1], (0,))
+            self.assertGreater(duty[1], 0.)
+            self.assertEqual(p.leg_index, 0)
+        p.update(scene((-.49, -.30, NORTH), [], .55))
+        self.assertEqual(p.step(.55), ZERO)
+        self.assertEqual(p.leg_index, 1)
+        self.assertAlmostEqual(p.route.legs[1].point[0], -.49)
+        duty = p.step(.56)
+        self.assertGreater(duty[0], 0.)
+        self.assertEqual(duty[1:], (0, 0))
+
+    def test_opening_can_cross_interior_when_both_wall_entries_are_unavailable(self):
+        p = SweepPolicy()
+        start = (.49, -.51, math.pi)
+        p.update(scene(start, [(x, .09) for x in (-.43, -.30, -.20, 0., .20, .30, .43)]))
+        transit_clear = p.transit_clear
+
+        def wall_entry_blocked(a, b, yaw, obstacles, **kwargs):
+            crosses_near_wall = a[1] < 0. < b[1] and max(abs(a[0]), abs(b[0])) > .47
+            return not crosses_near_wall and transit_clear(a, b, yaw, obstacles, **kwargs)
+
+        with mock.patch.object(p, 'transit_clear', side_effect=wall_entry_blocked):
+            route = p.plan(0.)
+        self.assertIsNotNone(route)
+        self.assertFalse(any(leg.edge for leg in route.legs))
+        push = next(leg for leg in route.legs if leg.mode == 'push')
+        self.assertGreater(push.point[1], 0.)
+        self.assertAlmostEqual(math.sin(push.yaw), 0.)
+
+    def test_opening_collects_along_direct_crossing_then_reaches_horizontal_push(self):
+        p = SynchronousSweep()
+        pose = (.419, -.452, 1.602)
+        blocks = [(-.563, .092), (-.434, .072), (-.320, .073), (-.213, .084),
+                  (-.072, .056), (.103, .079), (.226, .086), (.307, .084),
+                  (.406, .083), (.542, .083), (-.42, -.10), (.32, -.10)]
+        p.update(scene(pose, blocks))
+        route = p.plan(0.)
+        self.assertIsNotNone(route)
+        source = pose[:2]
+        crossed_seam = False
+        for leg in route.legs:
+            if leg.mode == 'transit' and source[1] < 0. < leg.point[1]:
+                crossed_seam = True
+                self.assertTrue(leg.collects)
+                self.assertAlmostEqual(source[0], leg.point[0])
+            if leg.mode == 'push':
+                self.assertGreater(leg.point[1], 0.)
+            source = leg.point
+        self.assertTrue(crossed_seam)
+        self.assertTrue(all(y > 0. for _, y in route.targets))
+        dt = .17
+        for tick in range(65):
+            stamp = tick * dt
+            if p.route is not None and p.route.uses_cargo:
+                blocks = [block for block in blocks
+                          if not (abs(block[0] - pose[0]) < .018 and 0. < pose[1] - block[1] < .15)]
+            p.update(scene(pose, blocks, stamp))
+            duty = p.step(stamp)
+            if p.phase == 'opening_push' and duty[0] > 0:
+                self.assertGreater(p.carry_count, 0)
+                push = p.route.legs[p.leg_index]
+                self.assertAlmostEqual(math.sin(push.yaw), 0.)
+                return
+            drive = min(dt, SHORT_LEASE_S - STREAM_SEND_MARGIN_S) if p.short_motion else dt
+            vx, vy, wz = estimate_motion(duty)
+            dx, dy = world(vx * drive, vy * drive, pose[2])
+            pose = (pose[0] + dx, pose[1] + dy, wrap(pose[2] + wz * drive))
+        self.fail((pose, p.phase, p.reason))
+
+    def test_side_approach_ends_with_a_pure_lateral_leg_on_both_sides(self):
+        for side, contact_x in ((-1, -.49), (1, .518)):
+            with self.subTest(side=side):
+                p = SweepPolicy()
+                p.stage = 'clusters'
+                target = (side * .569, -.16)
+                p.update(scene((0., -.35, NORTH), [target]))
+                p.route = p.plan(0.)
+                push_index = next(i for i, leg in enumerate(p.route.legs) if leg.mode == 'push')
+                alignment, entry = p.route.legs[push_index - 2:push_index]
+                self.assertEqual(alignment.yaw, NORTH)
+                self.assertEqual(entry.yaw, NORTH)
+                self.assertAlmostEqual(alignment.point[1], entry.point[1])
+                self.assertLess(abs(alignment.point[0]), abs(entry.point[0]))
+                p.leg_index = push_index - 1
+                pose = (contact_x, entry.point[1], NORTH)
+                p.update(scene(pose, [target], .05))
+                p.progress_pose, p.progress_time = p.pose, .05
+                duty = p.step(.05)
+                self.assertEqual(duty[0], 0)
+                self.assertLess(duty[1] * side, 0.)
+                p.update(scene(pose, [target], .25))
+                self.assertEqual(p.step(.25), ZERO)
+                self.assertEqual(p.leg_index, push_index)
+                self.assertGreater(p.step(.26)[0], 0.)
+                self.assertAlmostEqual(p.route.legs[push_index].point[0], contact_x)
+
+    def test_group_misses_defer_one_or_two_and_replan_for_three(self):
+        targets = ((0., -.26), (0., -.22), (0., -.18), (0., -.14))
+        other = (.30, -.12)
+        for missed in (1, 2, 3):
+            with self.subTest(missed=missed):
+                p = SweepPolicy()
+                p.stage = 'clusters'
+                p.update(scene((0., -.40, NORTH), [*targets, other]))
+                p.route = Route((Leg((0., .46), NORTH, 'push'),), ('group',), 0, targets, 4., targets)
+                p.progress_pose, p.progress_time = p.pose, 0.
+                p.step(0.)
+                p.update(scene((0., -.31, NORTH), [*targets, other], .17))
+                self.assertGreater(p.step(.17)[0], 0.)
+                p.update(scene((0., .16, NORTH), [*targets[:missed], other], .34))
+                self.assertGreater(p.step(.34)[0], 0.)
+                p.update(scene((0., .46, NORTH), [*targets[:missed], other], .68))
+                self.assertEqual(p.step(.68), ZERO)
+                self.assertIsNone(p.route)
+                self.assertEqual(len(p.pending()), missed + 1)
+                self.assertEqual(len(p.route_targets()), 1 if missed <= 2 else missed + 1)
+                self.assertEqual(p.stage_failures, int(missed > 2))
+
+    def test_middle_waypoints_keep_normal_tolerance_on_a_push_route(self):
+        p = SweepPolicy()
+        p.update(scene((0., -.374, NORTH), [(0., -.19)]))
+        p.route = Route((Leg((0., -.35), NORTH, 'transit'),
+                         Leg((0., -.29), NORTH, 'transit'),
+                         Leg((0., .50), NORTH, 'push')), ('north',), 0, (), 1.)
+        self.assertEqual(p.step(0.), ZERO)
+        self.assertEqual(p.leg_index, 1)
+
+    def test_crossed_push_entry_waits_for_a_fresh_view_instead_of_reversing(self):
+        for target_ahead in (True, False):
+            with self.subTest(target_ahead=target_ahead):
+                p = SweepPolicy()
+                p.update(scene((0., -.325, NORTH), [(0., -.20)]))
+                p.route = Route((Leg((0., -.30), NORTH, 'transit'),
+                                 Leg((0., .50), NORTH, 'push')), ('north',), 0, (), 1.)
+                p.progress_pose, p.progress_time = p.pose, 0.
+                self.assertGreater(p.step(0.)[0], 0.)
+                blocks = [(0., -.20)] if target_ahead else [(0., -.31)]
+                p.update(scene((0., -.275, NORTH), blocks, .17))
+                self.assertEqual(p.step(.17), ZERO)
+                self.assertEqual(p.step(.20), ZERO)
+                self.assertEqual(p.leg_index, 0)
+                p.update(scene((0., -.275, NORTH), blocks, .34))
+                self.assertEqual(p.step(.34), ZERO)
+                if target_ahead:
+                    self.assertEqual(p.leg_index, 1)
+                    self.assertGreater(p.step(.35)[0], 0.)
+                else:
+                    self.assertIsNone(p.route)
+
+
+class PushEvidenceTest(unittest.TestCase):
+    def start_push(self, x=0., *, yaw=NORTH, car_x=0., end=.45):
+        p = SweepPolicy()
+        p.stage = 'clusters'
+        p.update(scene((car_x, -.26, yaw), [(x, -.17)]))
+        p.route = Route((Leg((0., end), NORTH, 'push'),), ('k',), 0, (), 1.)
+        p.progress_pose, p.progress_time = p.pose, 0.
+        self.assertGreater(p.raw_command(0.)[0], 0)
+        return p
+
+    def test_centered_block_stays_inferred_after_visual_tracks_expire(self):
+        p = self.start_push()
+        for i, y in enumerate((-.22, -.16, -.11, -.06, -.01, .04, .09), start=1):
+            stamp = i * .17
+            # The vision stabilizer can still report the old position.
+            p.update(scene((0., y, NORTH), [(0., -.17)] if i <= 3 else [], stamp)
+                     | {'observed_blocks': []})
+            self.assertGreater(p.raw_command(stamp)[0], 0)
+            self.assertEqual(p.occluded_count, int(i > 1))
+        self.assertFalse(p.blocks)
+
+    def test_transit_counts_multiple_blocks_that_disappear_before_reaching_the_tag(self):
+        p = SweepPolicy()
+        blocks = [(0., -.12), (0., -.09), (.045, -.08)]
+        p.update(scene((0., -.25, NORTH), blocks))
+        p.route = Route((Leg((0., .12), NORTH, 'transit', forward_only=True, collects=True),
+                         Leg((0., .12), 0., 'turn')), ('across',), 0, (), 0.)
+        p.progress_pose, p.progress_time = p.pose, 0.
+        self.assertEqual(p.step(0.), (MIN_WHEEL_PWM, 0, 0))
+        p.update(scene((0., -.21, NORTH), [(.045, -.08)], .10))
+        p.step(.10)
+        p.update(scene((0., -.15, NORTH), [], .20))
+        p.step(.20)
+        self.assertEqual(p.estimated_cargo_count, 0)
+        p.update(scene((0., -.07, NORTH), [], .32))
+        self.assertEqual(p.estimated_cargo_count, 2)
+        p.step(.32)
+        p.update(scene((0., .12, NORTH), [], .48))
+        self.assertEqual(p.step(.48), ZERO)
+        self.assertEqual(p.estimated_cargo_count, 2)
+        self.assertEqual(p.carry_count, 2)
+        self.assertEqual(p.occluded_count, 0)
+
+    def test_returned_block_is_removed_without_revoking_other_piece(self):
+        p = self.start_push()
+        p.update(scene((0., -.24, NORTH), [(0., -.17), (0., -.14)], .07))
+        p.update(scene((0., -.19, NORTH), [], .17))
+        p.update(scene((0., -.13, NORTH), [(0., -.166)], .29))
+        self.assertEqual(p.occluded_count, 1)
+        self.assertAlmostEqual(p.occluded_blocks[0].block.y, -.14)
+
+    def test_cargo_estimate_accumulates_beyond_the_old_eight_block_limit(self):
+        p = self.start_push()
+        p.carry_count, p.carrying = 8, True
+        p.update(scene((0., -.22, NORTH), [], .10))
+        p.update(scene((0., -.16, NORTH), [], .20))
+        self.assertEqual(p.estimated_cargo_count, 9)
+        p.remember_intake()
+        self.assertEqual(p.carry_count, 9)
+
+    def test_edge_disappearance_and_side_reappearance_trigger_replanning(self):
+        p = self.start_push(.055)
+        p.update(scene((0., -.22, NORTH), [], .17))
+        p.raw_command(.17)
+        self.assertEqual(p.occluded_count, 0)
+        p.update(scene((0., -.16, NORTH), [(.12, -.16)], .34))
+        self.assertEqual(p.raw_command(.34), ZERO)
+        self.assertIsNone(p.route)
+        self.assertFalse(p.carrying)
+        self.assertEqual(len(p.observed_blocks), 1)
+
+    def test_side_reappearance_revokes_an_inferred_capture(self):
+        p = self.start_push()
+        p.update(scene((0., -.22, NORTH), [], .17))
+        p.raw_command(.17)
+        p.update(scene((0., -.16, NORTH), [], .34))
+        p.raw_command(.34)
+        self.assertEqual(p.occluded_count, 1)
+        p.update(scene((0., -.10, NORTH), [(.12, -.10)], .51))
+        self.assertEqual(p.raw_command(.51), ZERO)
+        self.assertIsNotNone(p.route)
+        self.assertEqual(p.occluded_count, 0)
+        self.assertEqual(p.raw_command(.53), ZERO)
+        self.assertIsNotNone(p.route)
+        p.update(scene((0., -.10, NORTH), [(.12, -.10)], .68))
+        self.assertEqual(p.raw_command(.68), ZERO)
+        self.assertIsNone(p.route)
+
+    def test_centerline_drift_cannot_turn_a_dropout_into_capture(self):
+        p = self.start_push()
+        p.update(scene((0., -.22, NORTH), [], .17))
+        p.raw_command(.17)
+        p.update(scene((-.045, -.16, NORTH), [], .34))
+        self.assertEqual(p.raw_command(.34), ZERO)
+        self.assertEqual(p.occluded_count, 0)
+        self.assertFalse(p.occluded_blocks)
+
+    def test_a_gap_between_frames_cannot_confirm_capture(self):
+        p = self.start_push()
+        p.update(scene((0., -.22, NORTH), [], .17))
+        p.raw_command(.17)
+        p.update(scene((0., -.16, NORTH), [], .60))
+        self.assertEqual(p.raw_command(.60), ZERO)
+        self.assertEqual(p.occluded_count, 0)
+        self.assertFalse(p.occluded_blocks)
+
+    def test_crossing_can_be_confirmed_on_a_second_frame_at_rest(self):
+        p = self.start_push(end=-.16)
+        p.update(scene((0., -.16, NORTH), [], .17))
+        self.assertEqual(p.raw_command(.17), ZERO)
+        self.assertIsNotNone(p.route)
+        self.assertEqual(p.occluded_count, 0)
+        p.update(scene((0., -.16, NORTH), [], .34))
+        self.assertEqual(p.raw_command(.34), ZERO)
+        self.assertIsNone(p.route)
+        self.assertEqual(p.carry_count, 1)
+
+    def test_a_block_ahead_is_evidence_but_a_block_behind_is_not(self):
+        p = self.start_push()
+        p.update(scene((0., -.20, NORTH), [(0., -.26), (0., .04)], .17))
+        self.assertTrue(p.blocks_in_front(p.route.legs[0]))
+        p.update(scene((0., -.20, NORTH), [(0., -.26)], .34))
+        self.assertFalse(p.blocks_in_front(p.route.legs[0]))
+
+    def test_push_turns_in_place_then_drives_straight_at_a_close_block(self):
+        p = SweepPolicy()
+        p.stage = 'clusters'
+        blocks = [(0., -.17)]
+        p.update(scene((0., -.26, NORTH + .30), blocks))
+        p.route = Route((Leg((0., .45), NORTH, 'push'),), ('k',), 0, (), 1.)
+        p.progress_pose, p.progress_time = p.pose, 0.
+        self.assertEqual(p.step(0.), (0, 0, -MIN_WHEEL_PWM))
+        p.update(scene((0., -.26, NORTH), blocks, .10))
+        self.assertEqual(p.step(.15), ZERO)
+        p.update(scene((0., -.26, NORTH), blocks, .18))
+        self.assertEqual(p.step(.26), (MIN_WHEEL_PWM, 0, 0))
+
+    def test_already_centered_close_block_gets_no_lateral_or_rotation_pwm(self):
+        p = self.start_push(yaw=NORTH - .12, car_x=.02)
+        self.assertEqual(p.raw_command(0.), (MIN_WHEEL_PWM, 0, 0))
 
 
 class SweepStageTest(unittest.TestCase):
@@ -1219,17 +1705,27 @@ class SweepStageTest(unittest.TestCase):
         self.assertEqual(policy.stage, 'clusters')
         self.assertEqual(policy.stage_failures, 0)
 
-    def test_clusters_complete_into_a_terminal_stage_when_cleared(self):
+    def test_clusters_wait_for_fresh_empty_frames_and_resume_for_returned_blocks(self):
         policy = self.make('clusters')
-        policy.update(scene((0., -.2, 0.), [], stamp=2.))     # 己方红块已清完
-        policy.route = self.route()
-        policy.finish(2.0, '推送结束')
-        self.assertEqual(policy.stage, 'done')
-        self.assertTrue(policy.complete)
-        self.assertEqual(policy.phase, 'done')
-        # 终态之后 step() 必须恒为零速度，不再规划。
         policy.update(scene((0., -.2, 0.), [], stamp=2.))
-        self.assertEqual(policy.step(2.1), ZERO)
+        policy.route = self.route()
+        policy.finish(2., 'push finished')
+        self.assertEqual(policy.stage, 'clusters')
+        for stamp in (2.2, 2.35):
+            policy.update(scene((0., -.2, 0.), [], stamp=stamp))
+            self.assertEqual(policy.step(stamp), ZERO)
+            self.assertEqual(policy.stage, 'clusters')
+        policy.update(scene((0., -.2, 0.), [], stamp=2.5))
+        self.assertEqual(policy.step(2.5), ZERO)
+        self.assertEqual(policy.stage, 'standby')
+        self.assertFalse(policy.complete)
+        policy.update(scene((0., -.2, 0.), [(0., -.3)], stamp=2.65))
+        self.assertEqual(policy.step(2.65), ZERO)
+        self.assertEqual(policy.step(2.68), ZERO)
+        self.assertEqual(policy.stage, 'standby')
+        policy.update(scene((0., -.2, 0.), [(0., -.3)], stamp=2.8))
+        self.assertEqual(policy.step(2.8), ZERO)
+        self.assertEqual(policy.stage, 'clusters')
 
     def test_successful_push_with_blocks_left_keeps_sweeping(self):
         """还有己方红块时推完一条不能进终态，否则第一铲成功就停住整局。"""
@@ -1248,13 +1744,13 @@ class SweepStageTest(unittest.TestCase):
         self.assertEqual(policy.stage, 'done')
         self.assertTrue(policy.complete)
 
-    def test_empty_field_in_clusters_enters_the_terminal_stage(self):
+    def test_one_empty_frame_cannot_stop_the_sweep_permanently(self):
         policy = self.make('clusters')
         policy.update(scene((0., -.2, 0.), [], stamp=2.))
-        policy.retry_at = -math.inf
-        policy.step(2.1)
-        self.assertEqual(policy.stage, 'done')
-        self.assertTrue(policy.complete)
+        self.assertEqual(policy.step(2.1), ZERO)
+        self.assertEqual(policy.step(2.2), ZERO)
+        self.assertEqual(policy.stage, 'clusters')
+        self.assertFalse(policy.complete)
 
     def test_unplannable_route_is_a_failure_not_a_completed_stage(self):
         policy = self.make('opening')

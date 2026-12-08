@@ -12,6 +12,7 @@ import sys
 import threading
 import time
 
+from daily_tools import saved_text
 from scene_vision import inspect_image
 from red_blocks import calibrate_red_config, load_red_config, save_red_config
 
@@ -75,11 +76,14 @@ class UsbCamera:
         self._lease = None
         self._closed = False
 
-    def run_adb(self, *args, device=True, check=True):
+    def _adb_command(self, args, device=True):
         prefix = [str(self.adb)]
         if device and self.serial:
             prefix += ["-s", self.serial]
-        result = subprocess.run(prefix + list(args), capture_output=True, text=True,
+        return prefix + list(args)
+
+    def run_adb(self, *args, device=True, check=True):
+        result = subprocess.run(self._adb_command(args, device), capture_output=True, text=True,
                                 encoding="utf-8", errors="replace", timeout=30)
         if check and result.returncode:
             raise RuntimeError((result.stderr or result.stdout).strip())
@@ -166,6 +170,8 @@ class UsbCamera:
                 raise RuntimeError("未发现 USB 手机。检查数据线和 USB 调试，或用菜单 8 检查 USB")
             self.serial = usb_devices[0]
         api = int(self.run_adb("shell", "getprop", "ro.build.version.sdk"))
+        if self.stop.is_set():
+            return
         if api < 31:
             raise RuntimeError(f"手机 Android API 为 {api}，相机取流需要 API 31 或更新版本")
         from daily_tools import camera_available
@@ -181,9 +187,14 @@ class UsbCamera:
             self.run_adb("push", str(self.server_file), self.remote_file)
         except RuntimeError:
             # USB 偶发 “failed to read copy response: EOF”，重推一次再判失败。
-            time.sleep(0.5)
+            if self.stop.wait(.5):
+                return
             self.run_adb("push", str(self.server_file), self.remote_file)
+        if self.stop.is_set():
+            return
         self.port = int(self.run_adb("forward", "tcp:0", f"localabstract:scrcpy_{scid}"))
+        if self.stop.is_set():
+            return
         options = [f"scid={scid}", "log_level=info", "video_source=camera",
                    "camera_facing=back", f"max_size={self.max_size}",
                    f"camera_fps={self.camera_fps}", "video_codec=h264",
@@ -205,7 +216,6 @@ class UsbCamera:
     def _read_logs(self):
         for line in self.process.stdout:
             self.logs.append(line.rstrip())
-            print(line.rstrip(), flush=True)
 
     def _connect_ready(self):
         # ADB may accept TCP before the Android socket exists. The dummy byte
@@ -245,7 +255,9 @@ class UsbCamera:
                 decoder.feed(data)
         except Exception as exc:
             if not self.stop.is_set():
-                self.error = str(exc)
+                detail = next((line for line in reversed(tuple(self.logs))
+                               if line.startswith(("[server] ERROR", "[server] WARN"))), "")
+                self.error = f"{exc} · {detail}" if detail else str(exc)
         finally:
             self.stop.set()
 
@@ -282,15 +294,17 @@ class UsbCamera:
                     self.process.wait(timeout=2)
         if self.log_reader:
             self.log_reader.join(timeout=1)
-        # Remove only this session's forward and uploaded file.
+        # Remove only this session's forward and uploaded file. Cleanup does not
+        # need pipes, which require extra subprocess reader threads on Windows.
+        cleanup = []
         if self.port:
-            try:
-                self.run_adb("forward", "--remove", f"tcp:{self.port}", check=False)
-            except (OSError, subprocess.SubprocessError):
-                pass
+            cleanup.append(("forward", "--remove", f"tcp:{self.port}"))
         if self.remote_file:
+            cleanup.append(("shell", "rm", "-f", self.remote_file))
+        for args in cleanup:
             try:
-                self.run_adb("shell", "rm", "-f", self.remote_file, check=False)
+                subprocess.run(self._adb_command(args), stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL, timeout=3)
             except (OSError, subprocess.SubprocessError):
                 pass
 
@@ -317,7 +331,9 @@ class RetryingCamera:
         if camera is not None:
             camera.stop.set()
         if self._thread.is_alive():
-            self._thread.join(timeout=1.)
+            # Leave the interpreter running until the session has released ADB
+            # and its camera lock, even if closing takes longer than a second.
+            self._thread.join()
 
     def _run(self):
         attempt = 0
@@ -521,10 +537,10 @@ def main():
                     else:
                         save_red_config(args.red_profile, calibrated)
                         red_config = calibrated
-                        print(f"Saved red-block color calibration: {args.red_profile}")
+                        print(saved_text(f"Saved red-block color calibration: {args.red_profile}"))
             elif key in (ord("s"), ord("S")):
                 for file in save_snapshot(output, original, image):
-                    print(f"Saved: {file}")
+                    print(saved_text(f"Saved: {file}"))
             if result is not None and time.monotonic() - last_console >= 1:
                 last_console = time.monotonic()
                 print(f"field={result['homography'] is not None}, own_groups={result['own_count']}, "

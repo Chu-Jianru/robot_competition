@@ -6,45 +6,54 @@ import math
 import threading
 import time
 
-from sweep_robot.competition_policy import CompetitionPolicy, NORTH, clamp, gap, plan_path, wrap
+from sweep_robot.competition_policy import CompetitionPolicy, NORTH, Object, clamp, gap, plan_path, wrap
 from chassis_link import MIN_WHEEL_PWM, wheel_pwm
 
 
 # Fiducial-relative outline in (forward, left) metres, also used by vision.
 OUTLINE = ((.058, -.053), (.058, .058), (-.012, .058), (-.012, .103),
            (-.155, .103), (-.155, -.077), (-.012, -.077), (-.012, -.053))
-WALL_LANES = {-1: -.487, 1: .505}
-# 北墙位置，与 `wall_violation` 里的 `y - .505` 同源。注意这是对**车心**的限制。
-NORTH_WALL_Y = .505
-# 围栏内沿到场地中心的距离，与 `wall_violation` 里的 `limit = .594` 同源。
-#
-# 这个值和 `NORTH_WALL_Y` 是**两个不同的东西**：`.505` 限制车心，`.594` 限制车体
-# 角点、也是物块真正能顶到的位置。历史上 `pile_clearance` 把 `.505` 当成物块前沿
-# 的目标线，结果物块停在离围栏 3.8 cm 的地方、车心只到 +.469（见问题四十一）。
+WALL_PLAN_SCALE = .50
+WALL_CONTACT_DISTANCE = .025
+EDGE_CONTACT_DISTANCE = .010
+WALL_CONTACT_SETTLE_S = .18
+WALL_BLOCK_MARGIN = .020
 FENCE_INNER = .594
-# 推送终点离墙留的余量，与东西向 `abs(WALL_LANES[wall]) - .036` 用同一个值。
+BODY_FRONT = max(forward for forward, _ in OUTLINE)
+BODY_REAR = min(forward for forward, _ in OUTLINE)
 PUSH_WALL_MARGIN = .036
-# 北向推送的车心终点。
-#
-# 历史：旧实现硬编码 .26，车心只到对方半区正中，滚刷前沿约 +.335，离北墙
-# 还有二十多厘米——物块被丢在半区中间，对方一伸手就能收回去。
-#
-# 现在推到「tag 几乎贴到场地边缘」：车心(tag) 直接压到 `NORTH_WALL_Y` 减去
-# 一个很小的安全余量。`wall_violation` 里 `y - .505` 这一条就是对**车心**
-# 的限制，所以车心最大就是 .505；再减去 `PUSH_TAG_MARGIN` 留出控制误差，
-# 取 +.500。
-#
-# 刷子前沿会到 +.500 + .067 = +.567，物块被顶到围栏内沿（0.594）附近，
-# 完全贴到对方墙根，对方既不容易收走、也挡在对方再往己方推的路上。
-#
-# 注意 `wall_violation` 还有一条 corner 判据（0.594 边界），车心 +.500 时
-# 角点最远到 +.558，仍在 0.594 以内，不会越界。
+OPENING_WALL_MARGIN = .12
+OPENING_SIDE_X = .46
+OPENING_CLEAR_Y = .20
+OPENING_HEADING_TOLERANCE = .20
+OPENING_ALIGN_RELEASE = .12
+OPENING_TURN_PULSE_ANGLE = .45
+OPENING_TURN_SETTLE_S = .06
+OPENING_PUSH_LANE_LIMIT = .045  # Beyond this offset a nominally centered block may be under a wheel.
+INTAKE_ALIGN_REACH = .16
+INTAKE_MAX_HEADING_CHANGE = .24
+SIDE_ENTRY_X = .46
+SIDE_ALIGNMENT_X = .40
+EDGE_BLOCK_X = .53
+GROUP_MISS_LIMIT = 2
 BRUSH_REACH = .067
 PUSH_TAG_MARGIN = .005
-NORTH_PUSH_FINISH = NORTH_WALL_Y - PUSH_TAG_MARGIN                  # +.500
+NORTH_PUSH_FINISH = FENCE_INNER - PUSH_TAG_MARGIN
 BRUSH_HALF = .067
+# Tag 到左右轮内缘的距离，取自实拍轮区（车体坐标左为正）。
+WHEEL_INNER_LEFT = .052
+WHEEL_INNER_RIGHT = .031
+WHEEL_SWEEP = ((-.071, -WHEEL_INNER_RIGHT), (WHEEL_INNER_LEFT, .132))
+CENTER_MARGIN = .004
+BLOCK_FRAME_GATE = .045
+INTAKE_LOST_REACH = .23
+INTAKE_LOST_MAX_S = .65
+INTAKE_RETURN_RADIUS = .075
+INTAKE_PATH_SHIFT = .030
+PUSH_LOOKAHEAD = .25
 ZERO = (0, 0, 0)
 TURN_TOLERANCE = .075
+TURN_OVERSHOOT = .25
 WAYPOINT_TOLERANCE = .030
 WALL_WAYPOINT_TOLERANCE = .035
 # 推送前最后一段的到位容差。`WALL_WAYPOINT_TOLERANCE` 的 3.5 cm 会让车停在
@@ -52,7 +61,9 @@ WALL_WAYPOINT_TOLERANCE = .035
 # 而终点判据照样把这条路线记成「推送完成」。实测 2026-12-01 集成回放：
 # 车停在 (-0.468,-0.133)，目标 (-0.484,-0.157)，差 1.6 cm 没退到位。
 PUSH_ENTRY_TOLERANCE = .012
+WAYPOINT_OVERSHOOT = .060
 REPOSITION_RETRY_S = 6.
+REPOSITION_LIMIT = 2
 # 贴墙原地转向时，车身四角会扫到 0.594 m 边界模型外约 12 mm（轮廓把 tag 板、
 # 导板和 5 mm 皮肤都算进去了）。零容差等于「贴墙以后不许转身」，车会彻底卡死；
 # 给 20 mm 余量，转角时车心不动，最多把角轻压到围栏上，车会被挡住而不会穿过去。
@@ -69,13 +80,8 @@ LONG_TRAVEL_HEADING = .20
 # 约束只针对「场地中间」：贴边时后退是必要的脱困动作，而且物块本来就在墙边，
 # 倒出来也还在己方半区，所以边界附近不禁。
 CARRY_SPAN = .38          # 车心离场地中线（y = 0）超过这个距离就算「贴边」，不再限制
-CARRY_CAP = 8             # 储存腔估计上限，防止一条路线覆盖很多块时估得离谱
 CARRY_PERMIT_ANGLE = math.radians(50)   # 倒车方向与分界线夹角在此以内算「平行后退」，允许
-# 卸货后退：车心进到离北墙这个距离以内，就认为已经「把物块送到对方半区底部」，
-# 此时垂直分界线后退是**想要的**动作——物块被退出来正好贴在对方墙根。
-# 取 0.18 m：比推送终点（+0.469）留出的车身长度还宽，覆盖「车心到了、物块还
-# 卡在腔里」那一小段；再深就没意义了，因为那时车已经顶到墙。
-DELIVER_SPAN = .18
+DELIVERY_MIN_Y = .325
 
 # ---------- 卸货后退（推到边缘之后把物块退出来）----------
 # 车底是球门状储存腔：前方没有挡板，开口在车心 +.058（`OUTLINE` 前缘），
@@ -116,7 +122,6 @@ CLUSTER_MAX_SPAN = .36
 # 一局里反复「选定路线 → 进度停滞 → 再选定」。
 STALL_TRANSIT_S = 4.5
 STALL_PUSH_S = 7.0
-RECOVER_S = 1.2          # 每次脱困动作持续多久
 RECOVER_LIMIT = 3        # 连续脱困这么多次还不动，才丢弃这条路线
 
 # 车道的失败记忆。固定 3 s 比「停滞判定 + 脱困」的一轮还短，于是判失败后
@@ -124,9 +129,9 @@ RECOVER_LIMIT = 3        # 连续脱困这么多次还不动，才丢弃这条�
 # 无限循环。改成按失败次数递增，同一条车道试过几次就退避得更久。
 LANE_MEMORY_S = 3.
 LANE_MEMORY_MAX_S = 20.
-# 清扫阶段顺序；`done` 是终态，进去就不再规划。阶段只在成功完成时前进，
-# 连续失败 STAGE_FAILURE_LIMIT 次才跳过本阶段。
-STAGES = ('opening', 'wall', 'clusters', 'done')
+# 清扫阶段顺序。连续失败 STAGE_FAILURE_LIMIT 次才跳过本阶段。
+# 己方红块暂时消失时，由视觉观察进入和退出 standby。
+STAGES = ('opening', 'wall', 'clusters')
 STAGE_FAILURE_LIMIT = 3
 
 # 混控时主轴预留 5 个百分点，供横向和转向纠偏使用。
@@ -151,6 +156,8 @@ MOTION_HORIZON_S = .250
 # 短驱动的安全预测覆盖一次固件租期（上限 150 ms）加少量滑行，与租期上限分开：
 # 预测只看「这一条指令能走多远」，续期是否发生由画面时效决定。
 SHORT_HORIZON_S = .180
+WALL_PULSE_S = .105
+WALL_HORIZON_S = .130
 
 
 def estimate_motion(duty):
@@ -246,6 +253,10 @@ def weight(block):
     return clamp(block.hx * block.hy / .0001, 1., 6.)
 
 
+def wheel_clearance(left, half_width):
+    return min(WHEEL_INNER_LEFT - left, WHEEL_INNER_RIGHT + left) - half_width
+
+
 def clusters(blocks):
     """把红块按「能不能一次推走」聚成组。
 
@@ -309,6 +320,17 @@ class Leg:
     point: tuple[float, float]
     yaw: float
     mode: str
+    wall_lane: float | None = None  # 横向抵墙前的计划车道，用于继续观察原来的墙边目标。
+    edge: int = 0  # 横移到左侧或右侧围栏后再进入下一段。
+    forward_only: bool = False
+    collects: bool = False
+
+
+@dataclass(frozen=True)
+class WaypointProgress:
+    stamp: float
+    point: tuple[float, float]
+    crossing_direction: float | None = None
 
 
 def legal_duty(duty):
@@ -357,13 +379,24 @@ class Route:
     wall: int
     focus: tuple[tuple[float, float], ...]
     count: float
+    targets: tuple[tuple[float, float], ...] = ()
+    uses_cargo: bool = False
+
+
+@dataclass(frozen=True)
+class OccludedBlock:
+    block: Object
+    missing_since: float
+    confirmed_at: float | None = None
+    misses: int = 1
+    crossed: bool = False
 
 
 class SweepPolicy(CompetitionPolicy):
     def __init__(self, duration=90.):
         super().__init__(duration)
         self.stage = 'opening'
-        self.complete = False      # 进入 done 终态后为 True，不再规划
+        self.complete = False
         self.stage_failures = 0    # 本阶段连续失败次数
         self.route = None
         self.leg_index = 0
@@ -371,15 +404,17 @@ class SweepPolicy(CompetitionPolicy):
         self.focus = ()
         self.last_key = None       # 上一版选中的路线键：重规划时优先沿用同一条，少跳变
         self.seam_bias = 0.
+        self.opponent_wall_ground = FENCE_INNER
+        self.opponent_wall_slope = 0.
         self.after_scene = -math.inf
         self.retry_at = -math.inf
         self.job_started = None
         self.row_front_contact = False
         self.short_motion = False
-        # 车底储存腔里是否有物块。推送段推过中线后置 False；
-        # 横推结束于侧墙时保守地按「腔里还有块」处理，见 update_carry_estimate()。
+        self.wall_pulse = False
+        # 已结束推送段中推断收进车底的物块，直到完成足够距离的倒车卸货。
         self.carrying = False
-        self.carry_count = 0       # 粗略估计腔里有几块，见 update_carry_estimate()
+        self.carry_count = 0
         self.carry_reason = ''
         # 已锁定的目标团：选中路线时就写入，失败后保留，避免在两个端头之间跳变。
         self.focus_until = 0.
@@ -388,18 +423,156 @@ class SweepPolicy(CompetitionPolicy):
         self.recover_until = -math.inf
         self.recover_count = 0
         self.recover_duty = ZERO
+        self.recovery_sample = None
         # 每条车道失败过几次，用于递增退避（见 lane_memory）
         self.failure_hits = {}
         # 当前推送段起步时的车心位置（见 push_travel）
         self.push_start = None
+        self.observed_blocks = ()
+        self.occluded_blocks = ()
+        self.empty_push_frames = 0
+        self.push_observed_at = -math.inf
+        self.unload_start = None
+        self.wall_probe = None
+        self.waypoint_progress = None
+        self.turn_progress = None
+        self.turn_pulse_until = None
+        self.turn_pulse_duty = ZERO
+        self.intake_yaw = None
+        self.opening_aligning = False
+        self.deferred_blocks = ()
+        self.route_misses = ()
+        self.push_had_contact = False
+        self.reposition_focus = ()
+        self.reposition_count = 0
+        self.field_vote = (None, -math.inf, 0)
 
     def update(self, scene):
+        previous_time, previous_pose = self.scene_time, self.pose if self.valid else None
+        previous_blocks = self.observed_blocks
         super().update(scene)
         if self.valid and scene['stamp'] == self.scene_time:
             self.seam_bias = scene.get('seam_bias', 0.)
+            self.opponent_wall_ground = scene.get('opponent_wall_ground', FENCE_INNER)
+            self.opponent_wall_slope = scene.get('opponent_wall_slope', 0.)
+            if self.scene_time > previous_time:
+                if 'observed_blocks' in scene:
+                    self.observed_blocks = tuple(Object(*values[:5]) for values in scene['observed_blocks'])
+                else:
+                    self.observed_blocks = tuple(block for block in self.blocks if block.stamp == self.scene_time)
+                if self.push_start is not None and self.route is not None:
+                    contiguous = previous_pose is not None and self.scene_time - previous_time <= .35
+                    self.observe_occlusions(previous_pose if contiguous else None, previous_blocks,
+                                            self.route.legs[self.leg_index])
+
+    def observe_occlusions(self, previous_pose, previous_blocks, leg):
+        """Estimate intake from fresh detections and the measured tag path."""
+        observations = self.observed_blocks
+        matched_old, matched_new = set(), set()
+        if previous_pose is not None:
+            pairs = sorted((math.hypot(old.x - new.x, old.y - new.y), i, j)
+                           for i, old in enumerate(previous_blocks)
+                           for j, new in enumerate(observations))
+            for distance, i, j in pairs:
+                if distance > BLOCK_FRAME_GATE:
+                    break
+                if i not in matched_old and j not in matched_new:
+                    matched_old.add(i)
+                    matched_new.add(j)
+
+        def relative(block, pose):
+            return local(block.x - pose[0], block.y - pose[1], pose[2])
+
+        def in_center(block, left, yaw):
+            half_width = abs(math.sin(yaw)) * block.hx + abs(math.cos(yaw)) * block.hy
+            return wheel_clearance(left, half_width) >= CENTER_MARGIN
+
+        progressing = False
+        tracks = list(self.occluded_blocks)
+        if previous_pose is not None and self.scene_time >= self.recover_until:
+            advance, _ = local(self.pose[0] - previous_pose[0], self.pose[1] - previous_pose[1], leg.yaw)
+            aligned = max(abs(wrap(pose[2] - leg.yaw)) for pose in (previous_pose, self.pose)) < .30
+            progressing = advance > .003 and aligned
+            if aligned:
+                for i, block in enumerate(previous_blocks):
+                    forward, left = relative(block, previous_pose)
+                    if (i not in matched_old and -.012 <= forward <= INTAKE_LOST_REACH
+                            and in_center(block, left, previous_pose[2])
+                            and all(math.hypot(block.x - track.block.x, block.y - track.block.y) > .012
+                                    for track in tracks)):
+                        tracks.append(OccludedBlock(block, self.scene_time))
+
+        reappeared = []
+        for i, track in enumerate(tracks):
+            for j, seen in enumerate(observations):
+                if j in matched_new:
+                    continue  # A visible neighbour belongs to its own track.
+                distance = math.hypot(seen.x - track.block.x, seen.y - track.block.y)
+                seen_forward, seen_left = relative(seen, self.pose)
+                near_carried_side = (track.confirmed_at is not None
+                                     and self.scene_time - track.confirmed_at <= .45
+                                     and -.155 <= seen_forward <= .07 and .025 < abs(seen_left) < .14)
+                if distance <= INTAKE_RETURN_RADIUS or near_carried_side:
+                    reappeared.append((distance, i, j))
+        returned = set()
+        for _, i, j in sorted(reappeared):
+            if i not in returned and j not in matched_new:
+                returned.add(i)
+                matched_new.add(j)
+
+        kept = []
+        for i, track in enumerate(tracks):
+            if i in returned:
+                continue
+            if track.confirmed_at is not None:
+                kept.append(track)
+                continue
+            if (previous_pose is None or self.scene_time < self.recover_until
+                    or self.scene_time - track.missing_since > INTAKE_LOST_MAX_S):
+                continue
+            block = track.block
+            forward, left = relative(block, self.pose)
+            old_forward, old_left = relative(block, previous_pose)
+            crossed = track.crossed
+            if not crossed and progressing and old_forward >= -.012 and forward <= 0. and old_forward > forward:
+                # Evaluate at the position where the tag actually passed the block.
+                ratio = clamp(old_forward / (old_forward - forward), 0., 1.)
+                yaw = previous_pose[2] + ratio * wrap(self.pose[2] - previous_pose[2])
+                crossed = (in_center(block, old_left + ratio * (left - old_left), yaw)
+                           and in_center(block, left, self.pose[2]))
+            if crossed or (forward > 0. and in_center(block, left, self.pose[2])):
+                misses = track.misses + (track.missing_since < self.scene_time)
+                confirmed_at = self.scene_time if misses >= 2 and crossed else None
+                kept.append(replace(track, misses=misses, crossed=crossed, confirmed_at=confirmed_at))
+        self.occluded_blocks = tuple(kept)
+
+    @property
+    def occluded_count(self):
+        return sum(track.confirmed_at is not None for track in self.occluded_blocks)
+
+    @property
+    def estimated_cargo_count(self):
+        return self.carry_count + self.occluded_count
+
+    def remember_intake(self):
+        if self.occluded_count:
+            self.carry_count = self.estimated_cargo_count
+            self.carrying = True
+            self.carry_reason = f'按 Tag 轨迹估计车底约有 {self.carry_count} 块'
+        self.occluded_blocks = ()
+        self.push_start = None
+        self.empty_push_frames = 0
+        self.push_observed_at = -math.inf
+        self.push_had_contact = False
 
     def pending(self):
         return [block for block in self.blocks if block.own]
+
+    def route_targets(self):
+        if self.stage == 'opening':
+            return [block for block in self.blocks if not block.own and block.y >= .025]
+        return [block for block in self.pending()
+                if all(math.dist((block.x, block.y), point) > .045 for point in self.deferred_blocks)]
 
     def focus_matches(self, group):
         """这一团是不是当前锁定的目标。
@@ -446,39 +619,73 @@ class SweepPolicy(CompetitionPolicy):
         hits = self.failure_hits.get(key, 0)
         return min(LANE_MEMORY_MAX_S, LANE_MEMORY_S * max(1, hits))
 
-    def recovery_duty(self, pushing):
-        """卡住时的原地脱困动作：小幅后退 + 转身，换个接触点再试。
+    def start_recovery(self, now):
+        leg = self.route.legs[self.leg_index] if self.route is not None else None
+        if self.opening_cargo() or (leg is not None and leg.mode == 'collect'):
+            self.abort(now, '开局收块路线停滞，停车后重新规划')
+            return ZERO
+        self.recover_count += 1
+        if self.recover_count > RECOVER_LIMIT:
+            self.abort(now, '\u5de6\u53f3\u8131\u56f0\u65e0\u6548\uff0c\u505c\u8f66\u540e\u91cd\u65b0\u9009\u8def')
+            return ZERO
+        turn = MIN_WHEEL_PWM if self.recover_count % 2 else -MIN_WHEEL_PWM
+        # Try alternate pivots, with a short retreat as a clearance-checked fallback.
+        self.recovery_sample = (self.scene_time, self.pose)
+        attempts = ((0, 0, turn), (0, 0, -turn))
+        if leg is None or not leg.forward_only:
+            attempts += ((-MIN_WHEEL_PWM, 0, 0),)
+        for duty in attempts:
+            if self.safe(estimate_motion(duty), now, horizon=WALL_HORIZON_S):
+                self.recover_duty = duty
+                self.recover_until = now + WALL_PULSE_S
+                self.short_motion = self.wall_pulse = True
+                self.wall_probe = self.waypoint_progress = self.turn_progress = None
+                direction = '\u5de6\u8f6c' if duty[2] > 0 else '\u53f3\u8f6c' if duty[2] < 0 else '\u77ed\u9000'
+                self.event(now, f'\u8def\u7ebf\u8fdb\u5ea6\u505c\u6ede\uff0c{direction}\u8131\u56f0\uff08\u7b2c {self.recover_count}/{RECOVER_LIMIT} \u6b21\uff09')
+                return duty
+        self.abort(now, '\u8131\u56f0\u52a8\u4f5c\u51c0\u7a7a\u4e0d\u8db3\uff0c\u505c\u8f66\u540e\u91cd\u65b0\u9009\u8def')
+        return ZERO
 
-        后退会被载物约束拦（场地中间垂直分界线倒车会把物块倒出来），
-        那就只转身——转身至少能改变受力方向，比原地干等强。
-        奇偶交替转向，避免总是往同一侧蹭、原地打转。
-
-        **脱困指令必须满足固件的混控约束**，否则 `stream()` 会直接拒绝，
-        车一帧都动不了，然后再次停滞、再发同一条被拒的指令——2026-12-01
-        07:18 那局 1152 次脱困、320 次指令被拒就是这么来的。
-
-        约束有两条：三轴绝对值之和 ≤ 100；混控后每轮 60–100。
-        `-TRAVEL_DUTY + TURN_DUTY` 直接相加是 127，超限；而且后退与转向
-        混控后四轮会变成 `(-122, 2, -122, 2)`，既超 100 又低于 60。
-        所以**不能把后退和转向叠在一起**，只能二选一：
-        要转身就纯转身（`(0, 0, ±60)`，四轮 `∓60`），要后退就纯后退
-        （`(∓60, 0, 0)`，四轮同向 60）。
-        """
-        turn = TURN_DUTY if self.recover_count % 2 else -TURN_DUTY
-        back = (-TRAVEL_DUTY, 0, 0) if pushing else (-MIN_WHEEL_PWM, 0, 0)
-        # 后退是首选（能真正脱离接触）；被载物约束拦下时退化成纯转身。
-        return back if not self.reverse_unsafe(back) else (0, 0, turn)
-
-    # ---------- 载物状态 ----------
+    def continue_recovery(self, now):
+        if self.recovery_sample is None:
+            return None
+        if now < self.recover_until:
+            self.short_motion = self.wall_pulse = True
+            return self.recover_duty
+        stamp, pose = self.recovery_sample
+        if self.scene_time <= max(stamp, self.recover_until):
+            return ZERO
+        if math.dist(self.pose[:2], pose[:2]) < .012 and abs(wrap(self.pose[2] - pose[2])) < .08:
+            return self.start_recovery(now)
+        self.recovery_sample = None
+        self.progress_pose, self.progress_time = self.pose, now
+        return None
 
     def carrying_blocks(self):
-        """车底储存腔里还有没有物块。
+        """车底可能有物块时启用载物限制。"""
+        return self.carrying or self.occluded_count > 0
 
-        车底是球门状空腔、没有挡板：推进去的物块靠前进方向的挤压留在里面。
-        这里不追求精确计数（相机从上方看不进车底），只用「最近一次推送是否
-        真把物块推走了」和「己方场上是否还有未处理的块」两个可观测量来判。
-        """
-        return bool(self.carrying)
+    def opening_cargo(self):
+        return (self.carrying and self.route is not None
+                and self.route.uses_cargo and not self.unloading())
+
+    def needs_opening_alignment(self, leg):
+        checks_heading = (leg.forward_only or leg.mode == 'collect'
+                          or (self.stage == 'opening' and (leg.mode == 'push' or leg.edge)))
+        limit = OPENING_ALIGN_RELEASE if self.opening_aligning else OPENING_HEADING_TOLERANCE
+        if leg.mode == 'collect':
+            limit = min(limit, TURN_TOLERANCE)
+        return checks_heading and abs(wrap(leg.yaw - self.pose[2])) > limit
+
+    def opening_turn_pulse(self, now, error):
+        """Near the target, turn once and wait for an image taken after stopping."""
+        if self.turn_pulse_until is None:
+            self.turn_pulse_until = now + WALL_PULSE_S
+            self.turn_pulse_duty = (0, 0, MIN_WHEEL_PWM if error > 0 else -MIN_WHEEL_PWM)
+        if now < self.turn_pulse_until and error * self.turn_pulse_duty[2] > 0:
+            self.short_motion = self.wall_pulse = True
+            return self.turn_pulse_duty
+        return ZERO
 
     def mid_field(self, pose=None):
         """车心是否在场地中间（离中线足够远才算贴边，那里后退不受限）。"""
@@ -492,11 +699,9 @@ class SweepPolicy(CompetitionPolicy):
         才能把它留在原地。而在对方半区靠墙处后退正是**想要的**结果——物块被
         退出来就贴在对方墙根，既不容易被收走，也挡在对方再往己方推的路上。
 
-        判据：车心已过中线、且离北墙足够近（`DELIVER_SPAN` 以内）。只认北向，
-        因为对方半区底部就是北墙那一侧。
         """
         x, y, _yaw = pose or self.pose
-        return y + self.seam_bias >= NORTH_WALL_Y - DELIVER_SPAN
+        return y + self.seam_bias >= DELIVERY_MIN_Y
 
     def unloading(self):
         """当前这一段是不是「推送之后的倒车卸货」。
@@ -539,7 +744,7 @@ class SweepPolicy(CompetitionPolicy):
 
         **例外：已经在对方半区底部卸货时，垂直后退是允许的。** 见 `delivering()`。
         """
-        if not self.carrying or self.pose is None:
+        if not self.carrying_blocks() or self.pose is None:
             return False
         pose = pose or self.pose
         if self.unloading():
@@ -572,64 +777,57 @@ class SweepPolicy(CompetitionPolicy):
             return ''
         return '车内有物块，场地中间不许垂直分界线倒车'
 
-    def update_carry_estimate(self):
-        """粗略估计车底储存腔里现在有没有物块、大概几块。
+    def unload_done(self, now, yaw):
+        if self.unload_start is not None:
+            forward, _ = local(self.unload_start[0] - self.pose[0],
+                               self.unload_start[1] - self.pose[1], yaw)
+            if forward >= -min(point[0] for point in OUTLINE) + UNLOAD_CLEAR:
+                self.carrying = False
+                self.carry_count = 0
+                self.carry_reason = ''
+        self.unload_start = None
+        self.event(now, '\u5df2\u5b8c\u6210\u5012\u8f66\u5378\u8d27\u6bb5')
 
-        相机从上方看不进车底，只能按「推了多少」和「推没推过中线」估：
-        - 推送段把红块扫进腔里 → 估计 += 这条路线覆盖的块数（至少 1）；
-        - 推送终点越过中线 → 物块留在对方半区，腔里清空；
-        - 换站位路线（没有推送段）不改变估计。
-        这是**估计值**，只用于决定要不要受「不许垂直分界线倒车」的约束，
-        不参与计分，也不要求精确。它故意保持保守：横推（东西向）结束于己方
-        半区的侧墙，物块还留在己方，按「腔里可能还有块」处理。
-
-        卸货后退（`unloading()`）**不**在这里清空估计：物块被退到墙根是物理
-        事实，但估计是按路线是否推过中线算的，两处各写一次会互相打架。
-        """
-        if self.route is None:
-            return
-        pushes = [leg for leg in self.route.legs if leg.mode == 'push']
-        if not pushes:
-            return
-        if pushes[-1].point[1] > .03:
-            # 推过中线：块留在对方半区，储存腔空了。
-            self.carry_count = 0
-            self.carrying = False
-            self.carry_reason = '推送越过中线，储存腔视为清空'
-            return
-        gained = max(1, int(round(self.route.count)))
-        self.carry_count = min(CARRY_CAP, self.carry_count + gained)
-        self.carrying = self.carry_count > 0
-        self.carry_reason = f'估计储存腔内约 {self.carry_count} 块'
-
-    def unload_done(self, now):
-        """倒车卸货段走完：物块已经被退到车体前面，记一条事件给现场看。
-
-        使用方要求：推送到边缘 → 先倒车把物块退出来 → 再去下一条路线。
-        这里只记事件，不动载物估计（见 `update_carry_estimate()` 的说明）。
-        """
-        self.event(now, '倒车卸货：车底腔里的物块退到墙根')
-
-    def wall_violation(self, pose):
+    def wall_distances(self, pose, scale=1.):
+        """Signed clearances from the outline to +x, -x, +y, -y fences."""
         x, y, yaw = pose
-        limit = FENCE_INNER
-        corners = (world(forward, left, yaw) for forward, left in OUTLINE)
-        return max(0., abs(x) - .515, -.548 - y, y - NORTH_WALL_Y,
-                   *(max(abs(x + dx), abs(y + self.seam_bias + dy)) - limit for dx, dy in corners))
+        y += self.seam_bias
+        north = self.opponent_wall_ground + self.opponent_wall_slope * x - y
+        if not scale:
+            return FENCE_INNER - x, FENCE_INNER + x, north, FENCE_INNER + y
+        corners = [world(scale * forward, scale * left, yaw) for forward, left in OUTLINE]
+        return (FENCE_INNER - x - max(dx for dx, _ in corners),
+                FENCE_INNER + x + min(dx for dx, _ in corners),
+                north - max(dy - self.opponent_wall_slope * dx for dx, dy in corners),
+                FENCE_INNER + y + min(dy for _, dy in corners))
+
+    def wall_violation(self, pose, *, scale=WALL_PLAN_SCALE):
+        return max(0., -min(self.wall_distances(pose, scale)))
+
+    def lane_limits(self, yaw, scale):
+        origin = local(0., -self.seam_bias, yaw)[1]
+        offsets = [left for _, left in OUTLINE]
+        return (origin - FENCE_INNER - min(offsets) * scale,
+                origin + FENCE_INNER - max(offsets) * scale)
+
+    def side_edge(self, side):
+        low, high = self.lane_limits(NORTH, WALL_PLAN_SCALE)
+        return -high + .002 if side < 0 else -low - .002
 
     def occupied_gap(self, pose, obstacles):
         return min((gap(pose[:2], o, .105, .105) for o in obstacles), default=1.)
 
     def transit_clear(self, start, end, yaw, obstacles, *, allow_exit=False):
         first = (*start, yaw)
-        wall = self.wall_violation(first)
+        initial_clearance = self.wall_distances(first, WALL_PLAN_SCALE)
         old_obstacle = self.occupied_gap(first, obstacles)
         steps = max(1, math.ceil(math.dist(start, end) / .035))
         for i in range(1, steps + 1):
             t = i / steps
             pose = (start[0] + t * (end[0] - start[0]), start[1] + t * (end[1] - start[1]), yaw)
-            margin = self.wall_violation(pose)
-            if margin > 0 and (not allow_exit or margin >= wall):
+            clearance_by_wall = self.wall_distances(pose, WALL_PLAN_SCALE)
+            if any(clearance < (min(0., initial) if allow_exit else 0.) - 1e-9
+                   for clearance, initial in zip(clearance_by_wall, initial_clearance)):
                 return False
             clearance = self.occupied_gap(pose, obstacles)
             if clearance < .006 and (not allow_exit or clearance <= old_obstacle):
@@ -677,8 +875,6 @@ class SweepPolicy(CompetitionPolicy):
                            math.pi / 4, -math.pi / 4, 3 * math.pi / 4, -3 * math.pi / 4):
                 angle = current + offset
                 hop = (point[0] + distance * math.cos(angle), point[1] + distance * math.sin(angle))
-                if not (-.52 <= hop[0] <= .52 and -.53 <= hop[1] <= .49):
-                    continue
                 if self.wall_violation((*hop, current)) > base:
                     continue
                 if not self.transit_clear(point, hop, current, obstacles, allow_exit=True):
@@ -687,7 +883,7 @@ class SweepPolicy(CompetitionPolicy):
                     return hop
         return None
 
-    def path_legs(self, points, yaw, obstacles, start):
+    def path_legs(self, points, yaw, obstacles, start, *, align_forward=False):
         """混合通行：短距离全向平移，长距离车头朝前。
 
         Mecanum 底盘能侧移，短程就该像 SLAM 里的全向底盘——**车头朝哪不影响往哪
@@ -710,6 +906,24 @@ class SweepPolicy(CompetitionPolicy):
                 continue
             length = math.dist(a, b)
             heading = math.atan2(b[1] - a[1], b[0] - a[0])
+            if align_forward:
+                if abs(wrap(heading - current)) > OPENING_HEADING_TOLERANCE:
+                    if not self.turn_clear(a, current, heading, obstacles):
+                        hop = self.escape_turn(a, heading, current, obstacles)
+                        if hop is None:
+                            return None
+                        # Face the actual next segment after moving away from the fence.
+                        heading = math.atan2(b[1] - hop[1], b[0] - hop[0])
+                        if not self.turn_clear(hop, current, heading, obstacles):
+                            return None
+                        legs.append(Leg(hop, current, 'transit'))
+                        a = hop
+                    legs.append(Leg(a, heading, 'turn'))
+                    current = heading
+                if not self.transit_clear(a, b, current, obstacles, allow_exit=a == start):
+                    return None
+                legs.append(Leg(b, heading, 'transit', forward_only=True, collects=True))
+                continue
             # 最后一段尽量直接用推送航向收尾，省掉「贴到预推位置再原地转身」。
             # 但只有行进方向与推送航向大致同向（±75°）时才这么做，否则就成了倒车。
             target = heading
@@ -743,8 +957,52 @@ class SweepPolicy(CompetitionPolicy):
                 current = target
             if not self.transit_clear(a, b, current, obstacles, allow_exit=a == start):
                 return None
-            legs.append(Leg(b, current, 'transit'))
+            advance, lateral = local(b[0] - a[0], b[1] - a[1], current)
+            collects = advance > .02 and abs(lateral) <= .017
+            legs.append(Leg(b, current, 'transit', collects=collects))
         return legs
+
+    def crossing_legs(self, start, cross, entry, yaw, obstacles):
+        """Use the forward intake gap for blocks near the direct crossing line."""
+        crossing_y = cross[1]
+        along_crossing = [block for block in self.observed_blocks
+                          if start[1] + BRUSH_REACH < block.y < crossing_y - .020
+                          and abs(block.x - cross[0]) < .15]
+
+        def preference(x):
+            centered = sum(wheel_clearance(x - block.x, block.hx) >= CENTER_MARGIN for block in along_crossing)
+            wheel_hits = sum(any(low < x - block.x + block.hx and x - block.x - block.hx < high
+                                 for low, high in WHEEL_SWEEP) for block in along_crossing)
+            return (wheel_hits - 2 * centered, abs(x - cross[0]))
+
+        lanes = {cross[0], *(block.x for block in along_crossing if abs(block.x - cross[0]) <= INTAKE_PATH_SHIFT)}
+        for x in sorted(lanes, key=preference):
+            legs = self.path_legs((start, (x, start[1]), (x, crossing_y),
+                                   (entry[0], crossing_y), entry), yaw, obstacles, start,
+                                  align_forward=True)
+            if legs is not None:
+                return legs
+        return None
+
+    def block_disturbance(self, start, legs):
+        """Estimate where a turn or a sideways approach can scatter visible blocks."""
+        point = start
+        exposed = set()
+        for leg in legs:
+            if leg.mode == 'turn':
+                for i, block in enumerate(self.observed_blocks):
+                    if math.hypot(block.x - point[0], block.y - point[1]) <= .145:
+                        exposed.add(i)
+            elif not leg.collects:
+                length = math.dist(point, leg.point)
+                if length > .005:
+                    direction = math.atan2(leg.point[1] - point[1], leg.point[0] - point[0])
+                    for i, block in enumerate(self.observed_blocks):
+                        advance, left = local(block.x - point[0], block.y - point[1], direction)
+                        if 0. < advance < length and abs(left) < .105:
+                            exposed.add(i)
+            point = leg.point
+        return len(exposed)
 
     def approach_legs(self, point, yaw, obstacles, deadline):
         x, y, old_yaw = self.pose
@@ -764,6 +1022,59 @@ class SweepPolicy(CompetitionPolicy):
                 return None
             return legs + [Leg(point, yaw, 'turn')]
 
+        if self.stage == 'opening' and yaw != NORTH and y < .025:
+            # A straight crossing from the present lane is the shortest entry.
+            # Keep the side approach as an option when its geometry works better.
+            cross_y = clamp(point[1] - .075, .025, .12) if point[1] >= .10 else point[1] + .09
+            if abs(wrap(NORTH - old_yaw)) <= .45 and abs(x) <= .46:
+                direct = self.crossing_legs(start, (x, cross_y), point, yaw, obstacles)
+                if direct is not None and (aligned := align(direct)) is not None:
+                    return aligned
+            side_y = y if abs(y) >= OPENING_CLEAR_Y else math.copysign(OPENING_CLEAR_Y, y)
+            side = -1 if point[0] < 0. else 1
+            edge_x = self.side_edge(side)
+            staging_x = x if side * x >= SIDE_ALIGNMENT_X and abs(wrap(NORTH - old_yaw)) < TURN_TOLERANCE \
+                else side * SIDE_ALIGNMENT_X
+            staging = (staging_x, side_y)
+            entry, across = (edge_x, side_y), (edge_x, point[1])
+            side_start = (x, side_y) if abs(side_y - y) > WAYPOINT_TOLERANCE else start
+            legs = self.path_legs((start, side_start, staging), NORTH, obstacles, start, align_forward=True)
+            if legs is not None:
+                heading = legs[-1].yaw if legs else old_yaw
+                if (self.turn_clear(staging, heading, NORTH, obstacles)
+                        and all(self.transit_clear(a, b, NORTH, obstacles, allow_exit=a == staging)
+                                for a, b in zip((staging, entry, across), (entry, across, point)))):
+                    if abs(wrap(NORTH - heading)) >= TURN_TOLERANCE:
+                        legs.append(Leg(staging, NORTH, 'turn'))
+                    legs.extend((Leg(entry, NORTH, 'transit', edge=side),
+                                 Leg(across, NORTH, 'transit', forward_only=across[1] >= entry[1],
+                                     collects=across[1] > entry[1])))
+                    if across != point:
+                        legs.append(Leg(point, NORTH, 'transit'))
+                    aligned = align(legs)
+                    if aligned is not None:
+                        return aligned
+            # Cross the seam through the interior and collect along the way.
+            for cross_x in (clamp(x, -.38, .38), side * .37, 0.):
+                legs = self.crossing_legs(start, (cross_x, cross_y), point, yaw, obstacles)
+                if legs is not None and (aligned := align(legs)) is not None:
+                    return aligned
+            return None
+
+        if yaw == NORTH and abs(point[0]) >= SIDE_ENTRY_X:
+            near_side = (x * point[0] > 0. and abs(x) >= SIDE_ALIGNMENT_X
+                         and abs(wrap(yaw - old_yaw)) < TURN_TOLERANCE)
+            alignment = (x if near_side else math.copysign(SIDE_ALIGNMENT_X, point[0]), point[1])
+            if near_side:
+                legs = self.path_legs((start, alignment), yaw, obstacles, start)
+            else:
+                legs = self.approach_legs(alignment, yaw, obstacles, deadline)
+            if legs is None or not self.transit_clear(alignment, point, yaw, obstacles, allow_exit=near_side):
+                return None
+            side = -1 if point[0] < 0. else 1
+            edge = side if abs(point[0] - self.side_edge(side)) <= .004 else 0
+            return legs + [Leg(point, yaw, 'transit', edge=edge)] if alignment != point or edge else legs
+
         # 最优先：先绕到「推送方向后方 12 cm」再对正直推，进场那一段就是前向，
         # 不用横着蹭进车道。其余两种 L 形和直连作为备选。
         behind_x, behind_y = world(-.12, 0., yaw)
@@ -775,6 +1086,7 @@ class SweepPolicy(CompetitionPolicy):
         # 不再绕。
         car_forward = local(self.pose[0] - point[0], self.pose[1] - point[1], yaw)[0]
         detour_first = car_forward < -.12
+        best = None
         for stage in stages:
             if time.monotonic() >= deadline:
                 break
@@ -783,25 +1095,46 @@ class SweepPolicy(CompetitionPolicy):
                 middles.insert(0, (behind,))
             for middle in middles:
                 points = (start, stage, *middle, point) if stage != start else (start, *middle, point)
-                legs = self.path_legs(points, yaw, obstacles, start)
+                legs = self.path_legs(points, yaw, obstacles, start, align_forward=self.stage == 'opening')
                 if legs is None:
                     continue
                 if eligible is None:
                     eligible = points
                 aligned = align(legs)
                 if aligned is not None:
-                    return aligned
+                    disturbance = self.block_disturbance(start, aligned)
+                    if not disturbance:
+                        return aligned
+                    if best is None or disturbance < best[0]:
+                        best = (disturbance, aligned)
+        if best is not None:
+            return best[1]
         budget = min(.022, deadline - time.monotonic())
         if eligible is not None and budget > 0:
             stage = eligible[1]
             path = plan_path(stage, point, obstacles, budget=budget)
             if path:
-                legs = self.path_legs((start, stage, *path), yaw, obstacles, start)
+                legs = self.path_legs((start, stage, *path), yaw, obstacles, start,
+                                      align_forward=self.stage == 'opening')
                 if legs is not None:
                     aligned = align(legs)
                     if aligned is not None:
                         return aligned
         return None
+
+    def _lateral_groups(self, group, yaw):
+        """把这一团的块按推送航向下的横向位置分成「几堆」，返回每堆的横向坐标。
+
+        直接用全局的 `clusters()` 分组：它已经按「刷宽能不能同时罩住」把块聚成
+        堆（横向 `CLUSTER_SPAN`、纵向 `CLUSTER_ROW_SPAN`、整堆跨度上限
+        `CLUSTER_MAX_SPAN`），语义正是「一次能推走的一堆」。这里只把每一堆投影到
+        推送航向的横向上，给 `push_candidates` 取形心用。
+
+        这样规划和评分用的是同一套分组口径，不会出现「评分按一堆算、候选却按
+        另一堆的形心生成」的不一致。
+        """
+        for pile in clusters(group):
+            yield [local(block.x, block.y, yaw)[1] for block in pile]
 
     def push_candidates(self, group, yaw, now, *, wall=0):
         projected = []
@@ -810,32 +1143,52 @@ class SweepPolicy(CompetitionPolicy):
             forward, left = local(block.x, block.y, yaw)
             projected.append((block, forward, left, c * block.hx + s * block.hy,
                               s * block.hx + c * block.hy))
+        scene_blocks = []
+        for block in self.blocks:
+            forward, left = local(block.x, block.y, yaw)
+            scene_blocks.append((forward, left, c * block.hx + s * block.hy,
+                                 s * block.hx + c * block.hy))
         lateral = [entry[2] for entry in projected]
-        lanes = {round(clamp(left + offset, -.505, .487), 3) for left in lateral
+        low, high = self.lane_limits(yaw, WALL_PLAN_SCALE)
+        # Shrink by one millimetre before rounding, so a boundary lane stays inside.
+        low, high = low + .001, high - .001
+        lanes = {round(clamp(left + offset, low, high), 3) for left in lateral
                  for offset in (0., -.032, .032)}
         lanes.update(round((a + b) / 2, 3) for a in lateral for b in lateral
-                     if abs(a - b) < .125 and -.505 <= (a + b) / 2 <= .487)
+                     if abs(a - b) < .125 and low <= (a + b) / 2 <= high)
+        for pile in self._lateral_groups(group, yaw):
+            centroid = sum(pile) / len(pile)
+            lanes.add(round(clamp(centroid, low, high), 3))
         if wall and yaw == NORTH:
-            # `wall` 阶段的推送车道：优先贴侧墙那条，但**不能只给这一条**。
-            # 旧实现把车道集合整个替换成 `{-WALL_LANES[wall], ...}`，于是只要
-            # 剩下的红块不在贴墙那条线上（`clusters` 之后的常态），
-            # `covered` 就是空集，`push_candidates` 一个候选都给不出——日志里
-            # 表现为「当前无可达推送路线」，连续 3 次就把 `wall` 阶段跳过。
-            # 贴墙车道排在前面（优先），其余按红块实际横向分布补上。
-            wall_lane = -WALL_LANES[wall]
-            lanes = {wall_lane, wall_lane + wall * .025} | lanes
+            wall_lane = high if wall < 0 else low
+            lanes.update((wall_lane, wall_lane + wall * .025))
         for lane in lanes:
-            if yaw != NORTH and world(0., lane, yaw)[1] > -.025:
-                continue
-            # 东西向推到侧墙前留 36 mm；北向同样推到北墙前 36 mm（车心 +.469），
-            # 而不是停在对方半区正中。见 NORTH_PUSH_FINISH 的说明。
-            finish = NORTH_PUSH_FINISH if yaw == NORTH else abs(WALL_LANES[wall]) - PUSH_WALL_MARGIN
-            covered = [(b, forward - hf, overlap) for b, forward, left, hf, hl in projected
+            if yaw != NORTH:
+                lane_y = world(0., lane, yaw)[1]
+                if (self.stage == 'opening' and lane_y < .025) or (self.stage != 'opening' and lane_y > -.025):
+                    continue
+            lane_x = world(0., lane, yaw)[0]
+            finish = self.opponent_wall_ground + self.opponent_wall_slope * lane_x - self.seam_bias - PUSH_TAG_MARGIN
+            if yaw != NORTH:
+                margin = OPENING_WALL_MARGIN if self.stage == 'opening' else PUSH_WALL_MARGIN
+                finish = FENCE_INNER - WALL_PLAN_SCALE * BODY_FRONT - margin
+            covered = [(b, forward - hf, left - lane, hl, overlap)
+                       for b, forward, left, hf, hl in projected
                        if forward <= finish + .075 and (overlap :=
                            (min(lane + BRUSH_HALF, left + hl) - max(lane - BRUSH_HALF, left - hl))
                            / max(.005, 2 * hl)) >= .40]
+            earliest = -math.inf
+            if self.stage == 'opening':
+                # A wall-side block can sit behind every legal brush starting point.
+                # Leave it for the next stage and keep the rest of the row eligible.
+                earliest = -FENCE_INNER - WALL_PLAN_SCALE * BODY_REAR + PUSH_TAG_MARGIN
+                covered = [entry for entry in covered if entry[1] >= earliest + BRUSH_REACH]
             if not covered:
                 continue
+            if yaw == NORTH and all(abs(block.x) >= EDGE_BLOCK_X for block, *_ in covered):
+                side = -1 if lane_x < 0. else 1
+                if abs(lane_x - self.side_edge(side)) > .004:
+                    continue
             # 推送起点 = 刷前那串物块的后沿再退 11.2 cm（助跑距离）。
             # **但不能为了凑固定助跑距离把车往后退**：旧实现无条件把起点定在
             # 「物块后沿 - 11.2 cm」，车明明已经站在车道正后方（甚至在物块与
@@ -844,43 +1197,52 @@ class SweepPolicy(CompetitionPolicy):
             #
             # 收紧的方向必须是**往前**（起点变大），而且上限是「物块后沿」：
             # 起点一旦越过物块，车就从物块前面起步，全程推空气。
-            rear = min(edge for _, edge, _ in covered)
-            start = rear - .112
+            rear = min(edge for _, edge, _, _, _ in covered)
+            start = max(rear - .112, earliest)
             if yaw == NORTH:
                 start = min(start, -.135)
             forward_of_car, _lateral_of_car = local(self.pose[0], self.pose[1], yaw)
             if forward_of_car > start:
                 # 车已经够靠前：只补够用的助跑，且**绝不越过物块后沿**。
-                start = max(start, min(forward_of_car - .02, rear))
+                start = max(start, min(forward_of_car - .02, rear - BRUSH_REACH))
+            if self.stage == 'opening':
+                start = min(start, -OPENING_SIDE_X)
             entry, exit_point = world(start, lane, yaw), world(finish, lane, yaw)
-            if start + .08 > finish or self.wall_violation((*entry, yaw)) or self.wall_violation((*exit_point, yaw)):
+            exit_clearance = self.wall_distances((*exit_point, yaw), WALL_PLAN_SCALE)
+            if yaw == NORTH:
+                # The last forward waypoint denotes contact at the ground line.
+                # The half outline still controls entry, both sides and turns.
+                tag_clearance = self.wall_distances((*exit_point, yaw), scale=0.)[2]
+                exit_clearance = (*exit_clearance[:2], tag_clearance, exit_clearance[3])
+            if start + .08 > finish or self.wall_violation((*entry, yaw)) or min(exit_clearance) < -1e-9:
                 continue
-            benefit = sum(weight(block) * overlap ** 2 for block, _, overlap in covered)
-            # **漏掉的块要计入代价。** 旧评分只看被覆盖块的权重和，于是
-            # 「窄缝里只推到 2 块、但离车近」会赢过「宽车道推 6 块、要绕一下」——
-            # 实机上就是车从两排物块**中间穿过去**：只擦到两侧各一块，
-            # 剩下的被车身撞散，而且车自己容易被卡住。
-            #
-            # 这里按「这一团里有多少块没被这条车道覆盖」扣分：漏得越多扣越狠。
-            # 权重用同一条 `weight()`，与收益同口径，避免大小块混算时失真。
-            covered_ids = {id(block) for block, _, _ in covered}
-            missed = sum(weight(block) for block in group if id(block) not in covered_ids)
-            total = sum(weight(block) for block in group)
-            # 覆盖率越低扣得越狠：全漏掉时 `benefit` 会被扣到 0 附近，
-            # 只漏一两块的小幅扣分，不会把本来正确的车道否掉。
-            coverage = 1. - (missed / total) if total > 0 else 1.
+            benefit = 0.
+            centered_count = 0
+            for block, _, offset, half_width, overlap in covered:
+                clearance = wheel_clearance(offset, half_width)
+                centered_count += clearance >= CENTER_MARGIN
+                centered = max(0., 1. - (offset / .050) ** 2)
+                # 擦到刷子边缘只给少量收益。贴墙没有居中路线时仍可尝试。
+                grip = clamp((clearance + .008) / .018, 0., 1.)
+                benefit += weight(block) * (.08 * overlap ** 2 + centered * grip)
             key = (self.stage, wall, round(yaw, 2), round(lane / .065))
             if now - self.failures.get(key, -math.inf) < self.lane_memory(key):
                 continue
             cost = .5 * math.dist(self.pose[:2], entry) + .15 * (finish - start)
-            # 覆盖率平方：漏一半块 → 只剩 25% 收益，不足以赢过覆盖更全的车道。
-            score = benefit * coverage ** 2 if self.stage == 'opening' else \
-                benefit * coverage ** 2 / (1 + cost)
+            # 也给车轮会扫到的非目标块计代价，避免主目标居中但顺路挤开其他块。
+            wheel_overlap = sum(
+                max(0., min(high, left - lane + hl) - max(low, left - lane - hl)) / (2 * hl)
+                for forward, left, hf, hl in scene_blocks
+                if start - .144 - hf <= forward <= finish + .015 + hf
+                for low, high in WHEEL_SWEEP)
+            score = benefit / (1 + .25 * wheel_overlap)
+            score /= 1 + cost
             if key == self.last_key:
                 # 视线抖动或重新规划时，同样的收益下沿用上一条车道，画面不会
                 # 每次规划都跳到另一条线上。
                 score *= 1.15
-            yield (round(score, 3), -cost), benefit, key, entry, exit_point, yaw, wall
+            targets = tuple((block.x, block.y) for block, *_ in covered)
+            yield (round(score, 3), -cost), centered_count, key, entry, exit_point, yaw, wall, targets
 
     def push_clear(self, start, end, yaw, obstacles):
         length, _ = local(end[0] - start[0], end[1] - start[1], yaw)
@@ -892,12 +1254,105 @@ class SweepPolicy(CompetitionPolicy):
                 return False
         return True
 
+    def opening_forward(self, now, obstacles):
+        """Prefer the current intake lane when it has a centered block ahead."""
+        start = self.pose[:2]
+        heading = self.pose[2]
+
+        def centered(point, yaw, reach):
+            c, s = abs(math.cos(yaw)), abs(math.sin(yaw))
+            for block in self.observed_blocks:
+                forward, left = local(block.x - point[0], block.y - point[1], yaw)
+                if (c * block.hx + s * block.hy < forward <= reach
+                        and wheel_clearance(left, s * block.hx + c * block.hy) >= CENTER_MARGIN):
+                    yield forward, (block.x, block.y)
+
+        def horizontal(point, yaw, intake=(), from_yaw=heading):
+            wall = 1 if yaw == 0. else -1
+            forward, lane = local(*point, yaw)
+            finish = FENCE_INNER - WALL_PLAN_SCALE * BODY_FRONT - OPENING_WALL_MARGIN
+            key = ('opening_forward', wall, round(point[1] / .06))
+            if (point[1] < .025 or finish - forward < .075
+                    or now - self.failures.get(key, -math.inf) < self.lane_memory(key)):
+                return None
+            covered = tuple(centered(point, yaw, finish - forward + BRUSH_REACH))
+            uses_cargo = bool(intake) or self.carrying
+            if not uses_cargo and not any(advance <= PUSH_LOOKAHEAD for advance, _ in covered):
+                return None
+            end = world(finish, lane, yaw)
+            back = self.unload_point(end, yaw)
+            if (back is None or not self.transit_clear(point, end, yaw, obstacles)
+                    or not self.transit_clear(end, back, yaw, obstacles)):
+                return None
+            prefix = ()
+            if abs(wrap(yaw - from_yaw)) >= TURN_TOLERANCE:
+                if not self.turn_clear(point, from_yaw, yaw, obstacles):
+                    return None
+                prefix = (Leg(point, yaw, 'turn'),)
+            legs = (*prefix, Leg(end, yaw, 'push'), Leg(back, yaw, 'retreat'))
+            ahead = tuple(target for _, target in covered)
+            return Route(legs, key, wall, intake + ahead, len(intake) + len(ahead), ahead, uses_cargo)
+
+        headings = (0., math.pi)
+        for yaw in headings:
+            if abs(wrap(yaw - heading)) <= OPENING_HEADING_TOLERANCE:
+                route = horizontal(start, yaw)
+                if route is not None:
+                    return route
+
+        if self.carrying and start[1] >= .025:
+            choices = [route for yaw in headings if (route := horizontal(start, yaw)) is not None]
+            if choices:
+                return min(choices, key=lambda route: abs(wrap(route.legs[-2].yaw - heading)))
+        intake_headings = {heading}
+        for block in self.observed_blocks:
+            dx, dy = block.x - start[0], block.y - start[1]
+            aim = math.atan2(dy, dx)
+            if .07 <= math.hypot(dx, dy) <= .32 and abs(wrap(aim - heading)) <= .45:
+                intake_headings.add(aim)
+        options = set()
+        for aim in intake_headings:
+            for advance, target in centered(start, aim, .32):
+                if advance >= .025:
+                    target_offset = local(target[0] - start[0], target[1] - start[1], aim)[1]
+                    options.add((math.dist(start, target), abs(target_offset),
+                                 abs(wrap(aim - heading)), advance, aim))
+        for _, _, _, advance, aim in sorted(options):
+            dx, dy = world(advance + .035, 0., aim)
+            point = (start[0] + dx, start[1] + dy)
+            if (point[1] < .035 or not self.turn_clear(start, heading, aim, obstacles)
+                    or not self.transit_clear(start, point, aim, obstacles, allow_exit=True)):
+                continue
+            intake = tuple(block_point for _, block_point in centered(start, aim, advance + .002))
+            choices = [route for yaw in headings if (route := horizontal(point, yaw, intake, aim)) is not None]
+            if choices:
+                route = max(choices, key=lambda route: (route.count, -math.dist(point, route.legs[-2].point)))
+                return replace(route, legs=(Leg(point, aim, 'collect'), *route.legs))
+        if start[1] < .025 and abs(wrap(heading - NORTH)) <= .45:
+            # A long opening can collect the row on the way across the seam.
+            # Keep the collection segment straight, then turn in the opponent half.
+            for cross_y in (.12, .20, .28):
+                advance = cross_y - start[1]
+                intake = tuple(target for _, target in centered(start, NORTH, advance - .030))
+                point = (start[0], cross_y)
+                if (not intake or not self.turn_clear(start, heading, NORTH, obstacles)
+                        or not self.transit_clear(start, point, NORTH, obstacles, allow_exit=True)):
+                    continue
+                choices = [route for yaw in headings if (route := horizontal(point, yaw, intake, NORTH)) is not None]
+                if choices:
+                    route = max(choices, key=lambda route: (route.count, -math.dist(point, route.legs[-2].point)))
+                    across = Leg(point, NORTH, 'transit', forward_only=True, collects=True)
+                    return replace(route, legs=(across, *route.legs))
+        return None
+
     def plan(self, now):
-        pending = self.pending()
+        pending = self.route_targets()
+        obstacles = self.forecast_obstacles()
         if not pending:
+            if self.stage == 'opening' and self.carrying:
+                return self.opening_forward(now, obstacles)
             return None
         started = time.monotonic()
-        obstacles = self.forecast_obstacles()
         focus_groups = [pending]
         if self.stage == 'clusters':
             # 团的选择要带滞回：一旦锁定了一团，下一轮还应优先它，否则
@@ -925,6 +1380,10 @@ class SweepPolicy(CompetitionPolicy):
 
     def plan_reposition(self, now, group, obstacles):
         """Change approach when the current position cannot start any push."""
+        if self.reposition_count >= REPOSITION_LIMIT and any(
+                math.dist((block.x, block.y), point) < .085
+                for block in group for point in self.reposition_focus):
+            return None
         x, y, yaw = self.pose
         start = (x, y)
         target = min(group, key=lambda block: math.dist(start, (block.x, block.y)))
@@ -942,9 +1401,14 @@ class SweepPolicy(CompetitionPolicy):
         if not choices:
             return None
         _, _, point, key = min(choices)
-        return Route((Leg(point, yaw, 'reposition'),), key, 0, (), 0.)
+        focus = tuple((block.x, block.y) for block in group)
+        return Route((Leg(point, yaw, 'reposition'),), key, 0, focus, 0.)
 
     def plan_route(self, now, focus_groups, obstacles, deadline, *, lateral=False):
+        if self.stage == 'opening':
+            route = self.opening_forward(now, obstacles)
+            if route is not None:
+                return route
         for group in focus_groups:
             if self.stage == 'opening':
                 headings = ((0., 1), (math.pi, -1))
@@ -957,7 +1421,15 @@ class SweepPolicy(CompetitionPolicy):
             else:
                 headings = ((NORTH, 0),)
             options = [entry for yaw, wall in headings for entry in self.push_candidates(group, yaw, now, wall=wall)]
-            for _, benefit, key, start, end, yaw, wall in sorted(options, reverse=True):
+            if self.stage == 'opening' and options:
+                best_coverage = max(option[1] for option in options)
+                # A comparable pass from the near side avoids a full-width detour.
+                options.sort(key=lambda option: (option[1] >= best_coverage - GROUP_MISS_LIMIT,
+                                                 -abs(self.pose[0] - math.copysign(OPENING_SIDE_X, option[3][0])),
+                                                 option[0]), reverse=True)
+            else:
+                options.sort(reverse=True)
+            for _, centered_count, key, start, end, yaw, wall, targets in options:
                 if time.monotonic() >= deadline:
                     return None
                 if obstacles and not self.push_clear(start, end, yaw, obstacles):
@@ -978,7 +1450,7 @@ class SweepPolicy(CompetitionPolicy):
                 back = self.unload_point(end, yaw)
                 if back is not None:
                     legs.append(Leg(back, yaw, 'retreat'))
-                return Route(tuple(legs), key, wall, tuple((b.x, b.y) for b in group), benefit)
+                return Route(tuple(legs), key, wall, tuple((b.x, b.y) for b in group), centered_count, targets)
         return None
 
     def start_search(self, now):
@@ -999,12 +1471,7 @@ class SweepPolicy(CompetitionPolicy):
         threading.Thread(target=search, daemon=True).start()
 
     def finish(self, now, reason, *, failed=False, blame_lane=True):
-        """结束当前路线。
-
-        阶段只在「成功完成」时前进；失败时留在本阶段重试，连续失败
-        `STAGE_FAILURE_LIMIT` 次才跳过，避免一次 abort 就被当成完成、
-        把没推的块算作已处理。`clusters` 清完后进入终态 `done`。
-        """
+        """结束当前路线，在下一张新画面上决定是否继续。"""
         if self.route is not None:
             if failed or self.route.legs[0].mode == 'reposition':
                 self.failures[self.route.key] = now
@@ -1036,6 +1503,7 @@ class SweepPolicy(CompetitionPolicy):
                     self.focus = self.route.focus
                     self.focus_until = now + FOCUS_LOCK_S
                     self.focus_retries = 0
+                    self.reposition_focus, self.reposition_count = (), 0
         if failed:
             # 规划不出路线同样算本阶段失败，不能因为 route 是 None 就漏计。
             self.stage_failures += 1
@@ -1046,8 +1514,18 @@ class SweepPolicy(CompetitionPolicy):
         elif self.stage_failures >= STAGE_FAILURE_LIMIT:
             # 失败到上限只允许「跳过本阶段」；`done` 不是可跳过的阶段，
             # 否则连推不动三次就把没清完的 clusters 当成清完，停到 90 秒结束。
-            advanced = self._advance_stage(now, completed=False)
+            advanced = self._advance_stage(now)
             self.stage_failures = 0 if advanced else STAGE_FAILURE_LIMIT
+        self.remember_intake()
+        self.route_misses = ()
+        self.recovery_sample = None
+        self.wall_probe = None
+        self.waypoint_progress = None
+        self.turn_progress = None
+        self.turn_pulse_until = None
+        self.opening_aligning = False
+        self.intake_yaw = None
+        self.unload_start = None
         self.route = None
         self.leg_index = 0
         self.phase = 'done' if self.complete else 'observe'
@@ -1063,25 +1541,30 @@ class SweepPolicy(CompetitionPolicy):
         else:
             self.event(now, reason)
 
-    def _advance_stage(self, now, *, completed=True):
-        """按 opening → wall → clusters → done 推进；返回是否真的换了阶段。
-
-        `completed=False` 表示这次是「连续失败、跳过本阶段」。`done` 是
-        「己方红块已清完」的终态：失败跳不过去，推完一条路线但场上还有己方
-        红块时也不能进——否则第一铲成功就整局停住，剩下七十秒全浪费。
-        """
+    def _advance_stage(self, now):
+        """Advance the planned sweep stages; field clearance is verified separately."""
         try:
             index = STAGES.index(self.stage) + 1
         except ValueError:
             return False
         if index >= len(STAGES):
             return False          # 已在终态，没有下一阶段
-        if STAGES[index] == 'done' and (not completed or self.pending()):
-            return False
         self.stage = STAGES[index]
-        if self.stage == 'done':
-            self.complete = True
         return True
+
+    def watch_own_blocks(self, now):
+        """Confirm an empty field and resume when fresh observations show blocks again."""
+        visible = any(block.own for block in self.observed_blocks)
+        last, stamp, count = self.field_vote
+        if self.scene_time > stamp:
+            count = count + 1 if last == visible and self.scene_time - stamp <= .35 else 1
+            self.field_vote = (visible, self.scene_time, count)
+        if self.stage == 'standby' and visible and count >= 2:
+            self.stage, self.phase = 'clusters', 'observe'
+            self.event(now, '连续画面确认红块回流，继续逐群清扫')
+        elif self.stage == 'clusters' and not visible and count >= 3:
+            self.stage = self.phase = 'standby'
+            self.event(now, '连续画面未见己方红块，停车观察回流')
 
     def abort(self, now, reason, *, blame_lane=True):
         """丢弃当前路线。
@@ -1104,23 +1587,30 @@ class SweepPolicy(CompetitionPolicy):
         self.planning_result = None
         self.planning_job = None
         self.job_started = None
+        self.remember_intake()
+        self.route_misses = ()
+        self.recovery_sample = None
+        self.wall_probe = None
+        self.waypoint_progress = None
+        self.turn_progress = None
+        self.turn_pulse_until = None
+        self.opening_aligning = False
+        self.intake_yaw = None
+        self.unload_start = None
         self.route = None
         self.leg_index = 0
         self.blocked_since = None
         self.short_motion = False
         self.row_front_contact = False
         self.progress_pose, self.progress_time = self.pose, now
+        self.field_vote = (None, -math.inf, 0)
         # 恢复后必须等一张比暂停时更新的画面再规划。
         self.after_scene = self.scene_time
         self.phase = 'observe'
         self.event(now, reason)
 
     def safe(self, cmd, now, escape_push=False, *, horizon=MOTION_HORIZON_S):
-        # 红块和对方车体允许接触，场地边界仍检查车身和转动后的投影。
-        # horizon 必须传下去：父类默认按速度估出 0.325 s，65% 占空比就是 9.5 cm，
-        # 贴墙时任何朝墙的指令都会被判「越界」，长距离导航因此反复 abort。
-        # 父类的车心轴对齐框在这里关掉：本类已用 OUTLINE 角点模型判边界，
-        # 两套模型并存时车心框更粗，会在贴墙和斜向移动时误拦。
+        # 平移通过 Tag 中心检查场地。转向另外检查规划轮廓的角点。
         if not super().safe(cmd, now, escape_push=escape_push, check_obstacles=False,
                             check_blocks=False, horizon=horizon, check_bounds=False):
             return False
@@ -1131,26 +1621,31 @@ class SweepPolicy(CompetitionPolicy):
             return False
         x, y, yaw = self.pose
         vx, vy, wz = cmd
+        leg = (self.route.legs[self.leg_index]
+               if self.route is not None and self.leg_index < len(self.route.legs) else None)
+        if (leg is not None and math.hypot(vx, vy) > .02
+                and (self.needs_opening_alignment(leg) or self.turn_pulse_until is not None)):
+            return False
         dx, dy = world(vx, vy, yaw)
-        old_wall = self.wall_violation(self.pose)
-        # 原地转向不改车心位置，允许四角扫出一点点（见 turn_clear）；平移仍按
-        # 「不得比现在更靠墙」判。
         pivot = math.hypot(vx, vy) < .02 and abs(wz) > .12
+        scale = WALL_PLAN_SCALE if pivot else 0.
+        allowance = TURN_SWEEP_TOLERANCE if pivot else 0.
+        previous = self.wall_distances(self.pose, scale)
+        if pivot and min(previous) < -allowance:
+            return False
         if pivot:
             # 转向的预测范围收到「还没转完的那点角度」以内。否则 0.25 s ×
             # 2.79 rad/s = 40° 的扫掠会把转到位之后的姿态也算成越界：贴墙时
             # 第一帧就被拦下，一局里反复回到「预测净空不足」。
-            leg = None if self.route is None or self.leg_index >= len(self.route.legs) \
-                else self.route.legs[self.leg_index]
-            if leg is not None and leg.mode == 'turn':
+            if (leg is not None and (leg.mode == 'turn' or self.opening_aligning)
+                    and self.recovery_sample is None):
                 remaining = abs(wrap(leg.yaw - yaw))
                 if remaining > 0:
                     horizon = min(horizon, max(.06, remaining / abs(wz)))
-        limit = old_wall + (TURN_SWEEP_TOLERANCE if pivot else 0.)
         for t in (horizon / 3, 2 * horizon / 3, horizon):
             pose = (x + dx * t, y + dy * t, yaw + wz * t)
-            margin = self.wall_violation(pose)
-            if margin > 0 and margin > limit:
+            if any(after < min(0., before) - allowance - 1e-9 for before, after in zip(
+                    previous, self.wall_distances(pose, scale))):
                 return False
         return True
 
@@ -1160,6 +1655,40 @@ class SweepPolicy(CompetitionPolicy):
             return 0.
         return local(self.pose[0] - self.push_start[0],
                      self.pose[1] - self.push_start[1], leg.yaw)[0]
+
+    def group_passed(self, leg):
+        return (len(self.route.targets) > GROUP_MISS_LIMIT and self.push_had_contact
+                and self.push_travel(leg) > .10
+                and all(local(x - self.pose[0], y - self.pose[1], leg.yaw)[0] <= BRUSH_REACH
+                        for x, y in self.route.targets))
+
+    def missed_group_blocks(self, leg):
+        if not self.group_passed(leg):
+            return ()
+        trailing = [block for block in self.observed_blocks
+                    if local(block.x - self.pose[0], block.y - self.pose[1], leg.yaw)[0] < -.035]
+        remaining = list(self.route.targets)
+        missed = []
+        for block in trailing:
+            if not remaining:
+                break
+            point = (block.x, block.y)
+            closest = min(remaining, key=lambda target: math.dist(point, target))
+            if math.dist(point, closest) <= .065:
+                remaining.remove(closest)
+                missed.append(block)
+        return tuple(missed)
+
+    def finish_sweep(self, now, reason):
+        missed = len(self.route_misses)
+        if missed > GROUP_MISS_LIMIT:
+            self.finish(now, f'归拢后仍有 {missed} 块遗漏，按新位置重规划', failed=True, blame_lane=False)
+            return
+        if missed:
+            if self.stage != 'opening':
+                self.deferred_blocks += tuple((block.x, block.y) for block in self.route_misses if block.own)
+            reason = f'归拢完成，暂留 {missed} 块漏块，继续下一趟'
+        self.finish(now, reason)
 
     def next_push_index(self):
         """当前段之后、最近的推送段下标；没有推送段则返回 None。
@@ -1174,72 +1703,195 @@ class SweepPolicy(CompetitionPolicy):
                 return index
         return None
 
-    def blocks_in_front(self, leg, *, reach=.11, lateral=None, behind=None):
-        """刷前（`reach` 以内、横向在刷宽内）有没有物块。
+    def waypoint_crossing(self, delta, tolerance):
+        """Hold on the first observed crossing and confirm with the next camera frame."""
+        progress = self.waypoint_progress
+        point = self.pose[:2]
+        if progress is None or self.scene_time - progress.stamp > .35:
+            self.waypoint_progress = WaypointProgress(self.scene_time, point)
+            return None
+        if self.scene_time <= progress.stamp:
+            return False if progress.crossing_direction is not None else None
+        # The mecanum controller can switch its primary axis near a waypoint.
+        # Use the measured motion of the crossing, including lateral travel.
+        corridor = max(tolerance, WAYPOINT_TOLERANCE)
+        self.waypoint_progress = WaypointProgress(self.scene_time, point)
+        if progress.crossing_direction is not None:
+            remaining, sideways = local(*delta, progress.crossing_direction)
+            return True if abs(sideways) <= corridor and -WAYPOINT_OVERSHOOT <= remaining <= .003 else None
+        dx, dy = (point[0] - progress.point[0], point[1] - progress.point[1])
+        travel = math.hypot(dx, dy)
+        if travel < .005:
+            return None
+        direction = math.atan2(dy, dx)
+        remaining, sideways = local(*delta, direction)
+        if abs(sideways) <= corridor and max(-travel, -WAYPOINT_OVERSHOOT) < remaining <= 0.:
+            self.waypoint_progress = WaypointProgress(self.scene_time, point, direction)
+            return False
+        return None
 
-        推送段用来区分「确实在推块」和「推空气」：接近段的航点容差会让车越过
-        目标物块几厘米，此时再往前推什么都推不到，但终点判据仍会把它当成功。
+    def can_continue_after_waypoint(self, push_entry):
+        next_index = self.leg_index + 1
+        if next_index >= len(self.route.legs):
+            return True
+        following = self.route.legs[next_index]
+        if following.mode == 'turn' and not self.turn_clear(self.pose[:2], self.pose[2], following.yaw, ()):
+            return False
+        if following.mode in ('transit', 'reposition', 'retreat'):
+            return self.transit_clear(self.pose[:2], following.point, following.yaw, (), allow_exit=True)
+        return (push_entry is None or self.opening_cargo()
+                or self.blocks_in_front(self.route.legs[push_entry], ahead_only=True))
 
-        `lateral` 可放宽横向判据：物块被推着走时会左右散开，用严格刷宽
-        （13.4 cm）去判会频繁误报「刷前无块」，把正在进行的推送打断。
+    def turn_crossing(self, error):
+        """Hold a small angular overshoot for confirmation, ignoring wrap at ±π."""
+        previous = self.turn_progress
+        if previous is not None and previous[0] == self.scene_time:
+            return False if previous[2] else None
+        self.turn_progress = (self.scene_time, error, False)
+        if previous is None or not 0. < self.scene_time - previous[0] <= .35:
+            return None
+        _, old_error, crossed = previous
+        if crossed and old_error * error >= 0. and abs(error) <= TURN_OVERSHOOT:
+            return True
+        if old_error * error < 0. and abs(old_error) <= .45 and abs(error) <= TURN_OVERSHOOT:
+            self.turn_progress = (self.scene_time, error, True)
+            return False
+        return None
 
-        **`reach` 必须足够大。** 物块被推着走时会滑到车前面，实测推送速度
-        292 mm/s、帧间隔 172 ms，一帧就差 50 mm，间距很容易累积到 12 cm
-        以上。旧实现用 11 cm（窗口上限 = reach + hx = 12 cm），一旦物块领先
-        超过 12 cm 就判「刷前无块」，把正在进行的推送整条丢掉。
+    def wall_arrival(self, leg, tolerance, now):
+        """Accept a stopped tag at a fence and drop the remaining outward error."""
+        delta = (leg.point[0] - self.pose[0], leg.point[1] - self.pose[1])
+        current, goal = self.wall_distances(self.pose), self.wall_distances((*leg.point, leg.yaw))
+        candidates = [(abs(offset), axis, 2 * axis + (offset < 0.)) for axis, offset in enumerate(delta)]
+        if leg.edge:
+            candidates = [(abs(delta[0]), 0, int(leg.edge < 0))]
+        for error, axis, face in sorted(candidates, reverse=True):
+            distance_limit = EDGE_CONTACT_DISTANCE if leg.edge else WALL_CONTACT_DISTANCE
+            if (leg.edge or error > .006) and max(current[face], goal[face]) <= distance_limit:
+                break
+        else:
+            self.wall_probe = None
+            return None
 
-        **`behind` 允许把「已经收进车底腔」也算作有效推送。** 车底是球门状
-        储存腔、前方没有挡板，物块被推进去之后就落到车体投影下方
-        （`forward` 变成负数），相机从上方**看不到它**。这时如果仍要求
-        「刷前必须看得见块」，就会在物块刚好被收进腔里的那一刻判「推空气」、
-        丢掉整条路线——而这恰恰是推送成功的中间状态。
-        2026-12-01 09:01 那局的证据：262.40s 还有 4 块，262.90s 只剩 1 块，
-        263.10s 立刻 abort「刷前无物块」；整局 `retreat` 一次没执行。
-        """
-        span = BRUSH_HALF + .01 if lateral is None else lateral
-        # `behind` 是「允许物块落在车心后方多远仍算有效」。默认 0 表示只认
-        # 刷前（保持旧行为）；推送段传一个正值，把车底腔也算进来。
-        back = 0. if behind is None else behind
-        for block in self.blocks:
+        coordinate = self.pose[axis]
+        probe = self.wall_probe
+        if leg.edge or math.hypot(*delta) >= tolerance:
+            if (probe is None or probe[0] != face or abs(coordinate - probe[1]) > .006
+                    or self.scene_time - probe[3] > .35):
+                self.wall_probe = (face, coordinate, self.scene_time, self.scene_time)
+                return None
+            self.wall_probe = (*probe[:3], self.scene_time)
+            if self.scene_time - probe[2] + 1e-9 < WALL_CONTACT_SETTLE_S:
+                return None
+
+        # Continue along the same wall at the measured tag position. Stop rebasing
+        # when the route leaves this lane, and keep later destinations as planned.
+        legs = list(self.route.legs)
+        outward = -1 if face % 2 else 1
+        for index in range(self.leg_index, len(legs)):
+            next_leg = legs[index]
+            if (abs(next_leg.point[axis] - leg.point[axis]) > .025
+                    and (not leg.edge or outward * (next_leg.point[axis] - coordinate) < 0.)):
+                break
+            point = list(next_leg.point)
+            point[axis] = coordinate
+            wall_lane = next_leg.wall_lane
+            if next_leg.mode == 'push' and wall_lane is None:
+                heading = world(1., 0., next_leg.yaw)
+                if abs(heading[axis]) < .20:
+                    wall_lane = local(*next_leg.point, next_leg.yaw)[1]
+            legs[index] = replace(next_leg, point=tuple(point), wall_lane=wall_lane, edge=0)
+        self.route = replace(self.route, legs=tuple(legs))
+        self.wall_probe = None
+        self.event(now, '贴边方向已停，按 Tag 实测位置继续')
+        return legs[self.leg_index]
+
+    def blocks_in_front(self, leg, *, ahead_only=False):
+        c, s = abs(math.cos(leg.yaw)), abs(math.sin(leg.yaw))
+        _, actual_lane = local(*self.pose[:2], leg.yaw)
+        wall_offset = 0.
+        if leg.wall_lane is not None:
+            # 仅对已接触的一侧保留小量观测余量。收进车底的判定仍使用实际轮间净宽。
+            _, rebased_lane = local(*leg.point, leg.yaw)
+            outward = leg.wall_lane - rebased_lane
+            outward_x, outward_y = world(0., outward, leg.yaw)
+            axis = 0 if abs(outward_x) >= abs(outward_y) else 1
+            face = 2 * axis + ((outward_x, outward_y)[axis] < 0.)
+            if self.wall_distances(self.pose)[face] <= WALL_CONTACT_DISTANCE:
+                wall_offset = outward
+        for block in self.observed_blocks:
             forward, left = local(block.x - self.pose[0], block.y - self.pose[1], leg.yaw)
-            if -back <= forward <= reach + block.hx and abs(left) <= span + block.hy:
+            half_length = c * block.hx + s * block.hy
+            half_width = s * block.hx + c * block.hy
+            minimum = half_length if ahead_only else -half_length
+            if not minimum <= forward <= PUSH_LOOKAHEAD + half_length:
+                continue
+            reach = BRUSH_HALF + half_width
+            if abs(left) <= reach:
+                return True
+            if (left * wall_offset > 0. and abs(left) <= reach + WALL_BLOCK_MARGIN
+                    and abs(actual_lane + left - leg.wall_lane) <= reach):
                 return True
         return False
 
-    def pile_clearance(self, leg):
-        """刷前那串物块的前沿离墙还有多远（负数为已经顶到墙）。
+    def nearby_intake(self, leg):
+        """Return the closest visible candidate in the planned intake strip."""
+        c, s = abs(math.cos(leg.yaw)), abs(math.sin(leg.yaw))
+        _, travel_lane = local(leg.point[0] - self.pose[0], leg.point[1] - self.pose[1], leg.yaw)
+        choices = []
+        for block in self.observed_blocks:
+            dx, dy = block.x - self.pose[0], block.y - self.pose[1]
+            forward, left = local(dx, dy, leg.yaw)
+            width = s * block.hx + c * block.hy
+            if (-.012 <= forward <= INTAKE_ALIGN_REACH and
+                    wheel_clearance(left - travel_lane, width) >= CENTER_MARGIN):
+                choices.append((forward, dx, dy, block))
+        return min(choices, key=lambda choice: choice[0]) if choices else None
 
-        以前只在 `opening` 阶段按**侧墙**算，北向推送（`wall` / `clusters`）根本
-        不走这个判据，于是「物块已经贴到北墙、车还在往前顶」没有任何收敛条件。
-        现在按推送航向选墙：北向看北墙，东西向看对应侧墙，`opening` 和北向
-        用同一套「贴到墙前就停」的语义。
-        """
+    def intake_command(self, now, leg, target):
+        _, dx, dy, block = target
+        yaw = self.pose[2]
+        along, sideways = local(dx, dy, yaw)
+        width = abs(math.sin(yaw)) * block.hx + abs(math.cos(yaw)) * block.hy
+        if along >= -.012 and wheel_clearance(sideways, width) >= CENTER_MARGIN:
+            self.short_motion = True
+            return (MIN_WHEEL_PWM, 0, 0)
+        if leg.wall_lane is not None:
+            return None
+        aim = math.atan2(dy, dx)
+        aim_error = wrap(aim - yaw)
+        limit = OPENING_HEADING_TOLERANCE if self.stage == 'opening' else INTAKE_MAX_HEADING_CHANGE
+        if (along >= .025 and abs(wrap(aim - leg.yaw)) <= limit and abs(aim_error) > TURN_TOLERANCE
+                and self.turn_clear(self.pose[:2], yaw, aim, self.forecast_obstacles())):
+            self.intake_yaw = aim
+            self.phase = self.stage + '_turn'
+            return self.opening_turn_pulse(now, aim_error)
+        self.abort(now, '红块偏出轮间通道，停车后从正后方重新进场')
+        return ZERO
+
+    def pile_clearance(self, leg):
+        # Only a visible train of blocks can provide evidence of pile-to-fence contact.
         front, lane = local(*self.pose[:2], leg.yaw)
         intervals = []
-        for block in self.blocks:
+        c, s = abs(math.cos(leg.yaw)), abs(math.sin(leg.yaw))
+        for block in self.observed_blocks:
             forward, left = local(block.x, block.y, leg.yaw)
             if abs(lane - left) < BRUSH_HALF and forward >= front:
-                intervals.append((forward - block.hx, forward + block.hx))
+                half_length = c * block.hx + s * block.hy
+                intervals.append((forward - half_length, forward + half_length))
         reach = front + .075
+        contact = None
         for low, high in sorted(intervals):
             if low > reach + .021:
                 break
             reach = max(reach, high)
+            contact = high if contact is None else max(contact, high)
+        if contact is None:
+            return math.inf
+        wall = FENCE_INNER
         if leg.yaw == NORTH:
-            # 北向：墙在车体前方，`reach` 就是物块前沿的世界 y。
-            wall = FENCE_INNER
-        else:
-            # 东西向横推：墙在侧向，物块被推到 |x| = 围栏内沿。
-            wall = FENCE_INNER
-        # 返回「物块前沿离围栏内沿还有多远」，所以就是围栏减去前沿。
-        #
-        # 历史写法是 `abs(WALL_LANES[wall]) + BRUSH_HALF - .008 - reach`：那串
-        # 补偿量是为了把「车心车道位置」换算成「物块前沿位置」，在东西向刚好
-        # 抵消成 .564（离围栏 3 cm，勉强能用）。但北向直接套用 `.505` 就错了——
-        # 那是**车心**上限，物块前沿只到 .556，`wall_space` 先归零就把车停住，
-        # 车心停在 +.47x，规划写的 +.500 永远到不了（问题四十一）。
-        # 统一按围栏内沿算，两个方向语义一致，也不再有隐藏的补偿常数。
-        return wall - reach
+            wall = self.opponent_wall_ground + self.opponent_wall_slope * self.pose[0] - self.seam_bias
+        return wall - contact
 
     def retreat_from_contact(self, leg):
         """推送停稳后，把卸货后退的落点改成「从**实际**停下的位置往后退」。
@@ -1252,6 +1904,7 @@ class SweepPolicy(CompetitionPolicy):
         next_leg = self.route.legs[self.leg_index + 1]
         if next_leg.mode != 'retreat':
             return
+        self.unload_start = self.pose[:2]
         goal = self.unload_point(self.pose[:2], leg.yaw)
         if goal is not None:
             legs = (*self.route.legs[:self.leg_index + 1], replace(next_leg, point=goal))
@@ -1259,6 +1912,7 @@ class SweepPolicy(CompetitionPolicy):
 
     def step(self, now):
         self.short_motion = False
+        self.wall_pulse = False
         if self.start_time is None:
             self.start_time = now
         if now - self.start_time >= self.duration:
@@ -1277,11 +1931,35 @@ class SweepPolicy(CompetitionPolicy):
         # 320 次「指令被拒绝」、1152 次脱困就是这个死循环。
         duty = clamp_duty(duty)
         velocity = estimate_motion(duty)
+        if self.wall_pulse:
+            if self.safe(velocity, now, horizon=WALL_HORIZON_S):
+                self.blocked_since = None
+                return duty
+            if self.turn_pulse_until is None:
+                return ZERO
+            if self.blocked_since is None:
+                self.blocked_since = now
+            elif now - self.blocked_since > .65:
+                self.abort(now, '转向脉冲净空不足，停车后重新规划')
+            return ZERO
+        dx, dy = world(velocity[0] * SHORT_HORIZON_S, velocity[1] * SHORT_HORIZON_S, self.pose[2])
+        if math.hypot(dx, dy) > .005:
+            projected = (self.pose[0] + dx, self.pose[1] + dy, self.pose[2])
+            if any(after < .010 and after < before - .004 for before, after in zip(
+                    self.wall_distances(self.pose), self.wall_distances(projected))):
+                self.short_motion = True
         if not self.short_motion and self.safe(velocity, now):
             self.blocked_since = None
             return duty
         if self.safe(velocity, now, horizon=SHORT_HORIZON_S):
             self.short_motion = True
+            self.blocked_since = None
+            return duty
+        leg = self.route.legs[self.leg_index] if self.route is not None else None
+        if (leg is not None and (leg.edge or (leg.mode == 'push' and leg.yaw == NORTH and velocity[0] > 0.
+                                             and self.wall_distances(self.pose, scale=0.)[2] < .09))
+                and self.safe(velocity, now, horizon=WALL_HORIZON_S)):
+            self.short_motion = self.wall_pulse = True
             self.blocked_since = None
             return duty
         if self.blocked_since is None:
@@ -1295,6 +1973,9 @@ class SweepPolicy(CompetitionPolicy):
 
     def raw_command(self, now):
         self.row_front_contact = False
+        if self.stage == 'standby':
+            self.watch_own_blocks(now)
+            return ZERO
         if self.route is None:
             if self.job_started is not None:
                 if self.planning_result is None and now - self.job_started < 1.0:
@@ -1311,128 +1992,242 @@ class SweepPolicy(CompetitionPolicy):
                     self.finish(now, '当前无可达推送路线，刷新分布后再选', failed=True)
                     return ZERO
                 self.leg_index = 0
+                self.waypoint_progress = None
+                self.turn_progress = None
                 self.progress_pose = self.pose
                 self.progress_time = now
                 self.recover_count, self.recover_until = 0, -math.inf
+                self.field_vote = (None, -math.inf, 0)
                 if self.route.legs[0].mode == 'reposition':
+                    same = any(math.dist(a, b) < .085 for a in self.route.focus for b in self.reposition_focus)
+                    self.reposition_count = self.reposition_count + 1 if same else 1
+                    self.reposition_focus = self.route.focus
                     self.event(now, '当前无可达推送路线，先换站位再规划')
                 else:
-                    self.event(now, f'{self.stage} 选定路线，预计覆盖 {self.route.count:.1f} 块')
+                    self.event(now, f'{self.stage} 选定路线，预计居中覆盖 {self.route.count:g} 块')
             elif now >= self.retry_at and self.scene_time > self.after_scene:
                 if self.complete:
                     self.phase = 'done'
-                elif self.pending():
+                elif self.route_targets() or (self.stage == 'opening' and self.carrying):
                     self.start_search(now)
-                elif self.stage == 'clusters':
-                    # 己方红块清完：进入终态，不再反复规划到 90 秒。
-                    self.finish(now, '己方红块已清完')
+                elif self.stage == 'opening' and self.pending():
+                    self.finish(now, '对方半区未见可横推目标，进入己方纵推清扫')
+                elif self.stage == 'clusters' and not self.pending():
+                    self.watch_own_blocks(now)
                 else:
+                    self.field_vote = (None, -math.inf, 0)
                     self.phase = 'guard'
             return ZERO
 
         leg = self.route.legs[self.leg_index]
         self.phase = self.stage + '_' + leg.mode
         pushing = leg.mode == 'push'
-        if pushing and self.push_start is None:
-            self.push_start = self.pose[:2]
-        elif not pushing:
-            self.push_start = None
-        # 正在脱困：先把这一小段脱困动作走完，不打断它。
-        if now < self.recover_until:
-            return self.recover_duty
+        collecting = leg.mode == 'collect'
+        recovery = self.continue_recovery(now)
+        if recovery is not None:
+            return recovery
         error = wrap(leg.yaw - self.pose[2])
         delta = (leg.point[0] - self.pose[0], leg.point[1] - self.pose[1])
         distance = math.hypot(*delta)
         forward, left = local(*delta, leg.yaw)
+        settled_crossing = False
+        if (self.turn_pulse_until is None and self.turn_pulse_duty != ZERO
+                and (abs(error) <= OPENING_TURN_PULSE_ANGLE or error * self.turn_pulse_duty[2] < 0.)):
+            # A continuous turn can reach the target between frames. Let it stop
+            # and measure the residual angle before deciding on a shorter pulse.
+            self.turn_pulse_until = now
+        if self.turn_pulse_until is not None:
+            self.phase = self.stage + '_turn'
+            turn_error = error if self.intake_yaw is None else wrap(self.intake_yaw - self.pose[2])
+            if self.scene_time >= self.turn_pulse_until + OPENING_TURN_SETTLE_S:
+                settled_crossing = (self.intake_yaw is None and error * self.turn_pulse_duty[2] <= 0.
+                                    and abs(error) <= OPENING_HEADING_TOLERANCE)
+                self.turn_pulse_until = None
+                self.turn_pulse_duty = ZERO
+                self.intake_yaw = None
+            elif (now < self.turn_pulse_until and abs(turn_error) > TURN_TOLERANCE
+                  and turn_error * self.turn_pulse_duty[2] > 0.):
+                return self.opening_turn_pulse(now, turn_error)
+            else:
+                return ZERO
+
+        if settled_crossing:
+            self.opening_aligning = False
+        if self.needs_opening_alignment(leg):
+            self.opening_aligning = True
+            if self.progress_pose is None or abs(wrap(leg.yaw - self.progress_pose[2])) - abs(error) > .05:
+                self.progress_pose, self.progress_time = self.pose, now
+            if (not self.turn_clear(self.pose[:2], self.pose[2], leg.yaw, self.forecast_obstacles())
+                    or now - self.progress_time > STALL_TRANSIT_S):
+                self.abort(now, '开局航向未对准，停车后重新规划')
+                return ZERO
+            self.phase = self.stage + '_turn'
+            if abs(error) <= OPENING_TURN_PULSE_ANGLE:
+                return self.opening_turn_pulse(now, error)
+            self.short_motion = True
+            self.turn_pulse_duty = (0, 0, MIN_WHEEL_PWM if error > 0 else -MIN_WHEEL_PWM)
+            return self.turn_pulse_duty
+        self.opening_aligning = False
+        tracking_intake = pushing or collecting or leg.collects
+        if tracking_intake and self.push_start is None:
+            self.push_start = self.pose[:2]
+        elif not tracking_intake:
+            self.push_start = None
         # 推送段都要看「刷前那串物块离墙还有多远」：贴到墙就停，不许继续顶。
         # 以前只对 `opening` 生效，北向推送没有收敛条件。
         wall_space = self.pile_clearance(leg) if pushing else math.inf
         if leg.mode == 'turn':
-            complete = abs(error) < TURN_TOLERANCE
+            tolerance = OPENING_ALIGN_RELEASE if self.stage == 'opening' else TURN_TOLERANCE
+            complete = abs(error) < tolerance
+            if settled_crossing and not complete:
+                if not self.can_continue_after_waypoint(self.next_push_index()):
+                    self.abort(now, '转向越过目标角度，从实测位置重新规划', blame_lane=False)
+                    return ZERO
+                complete = True
+            if not complete:
+                crossed = self.turn_crossing(error)
+                if crossed is False:
+                    return ZERO
+                if crossed is True:
+                    push_entry = self.next_push_index()
+                    if not self.can_continue_after_waypoint(push_entry):
+                        self.abort(now, '转向越过目标角度，从实测位置重新规划', blame_lane=False)
+                        return ZERO
+                    complete = self.stage != 'opening' or abs(error) <= OPENING_HEADING_TOLERANCE
+        elif collecting:
+            complete = forward < .011
+            if complete and not self.occluded_count:
+                if self.scene_time > self.push_observed_at:
+                    self.empty_push_frames += 1
+                    self.push_observed_at = self.scene_time
+                if self.empty_push_frames >= 2:
+                    self.abort(now, '未确认红块收进车底，按新位置重新规划')
+                return ZERO
+            if complete:
+                push, retreat = self.route.legs[-2:]
+                point = self.pose[:2]
+                yaw = push.yaw
+                _, lane = local(*point, yaw)
+                finish, _ = local(*push.point, yaw)
+                end = world(finish, lane, yaw)
+                back = self.unload_point(end, yaw)
+                obstacles = self.forecast_obstacles()
+                if (point[1] < .025 or abs(left) > .025 or back is None
+                        or not self.turn_clear(point, self.pose[2], yaw, obstacles)
+                        or not self.transit_clear(point, end, yaw, obstacles)
+                        or not self.transit_clear(end, back, yaw, obstacles)):
+                    self.abort(now, '收块后当前位置无法转向，停车后重新规划')
+                    return ZERO
+                prefix = (leg,)
+                if abs(wrap(yaw - self.pose[2])) >= TURN_TOLERANCE:
+                    prefix += (Leg(point, yaw, 'turn'),)
+                self.route = replace(self.route, legs=(*prefix, replace(push, point=end), replace(retreat, point=back)))
         elif pushing:
+            if self.stage == 'opening' and forward >= .055 and abs(left) > OPENING_PUSH_LANE_LIMIT:
+                self.abort(now, '开局横推偏离车道，停车后按红块位置重新规划')
+                return ZERO
             complete = forward < .011 or wall_space <= .008
-            # 推送段刚起步却离最近的块还很远，说明车压根没退到物块后方——
-            # 这是「推空气」的另一种形态：接近段用 3.5 cm 的航点容差停在物块
-            # 前方，接着原地转向、往前推，物块留在原地，而终点判据照样把这条
-            # 路线记成「推送完成」。实测 2026-12-01 集成回放就是这样。
-            #
-            # 判据放在「已经走过 6 cm」之后：`opening` 的第一段推送本来就从
-            # 较远处起推（实测起点距最近物块 12 cm），起步瞬间没块是正常的。
-            #
-            # 横向 18 cm、纵向前伸 25 cm、纵向后伸 16 cm：
-            #   - 物块被推着走会左右散开、也会滑到车前面（一帧就差 5 cm）；
-            #   - 更关键的是**物块被收进车底腔后就看不见了**（`forward` 变负），
-            #     而这正是推送成功的中间状态。旧实现要求 forward >= -1 cm，
-            #     物块一进腔就判「刷前无块」、丢弃整条路线。
-            # 09:01 那局的直接证据：262.40s 还有 4 块、pwm=(66,-3,-3) 正在推；
-            # 262.90s 只剩 1 块；263.10s 立刻 abort「刷前无物块」。
-            # `retreat` 全程 0 次。
-            # 后伸取 16 cm：车体投影 rear 是 -155 mm，刚好覆盖车底腔；
-            # 再大就会把「车远远推过去、物块落在身后」也当成有块。
-            if (not complete and self.push_travel(leg) > .06
-                    and not self.blocks_in_front(leg, reach=.25, lateral=.18, behind=.16)):
-                self.abort(now, '刷前无物块，已越过目标块，重新选路', blame_lane=False)
+            if leg.yaw == NORTH and self.occluded_count and forward >= .011:
+                complete = False
+            if (.011 <= forward < .055 and self.leg_index + 1 < len(self.route.legs)
+                    and self.route.legs[self.leg_index + 1].mode == 'retreat'
+                    and leg.yaw != NORTH
+                    and not self.safe(estimate_motion((MIN_WHEEL_PWM, 0, 0)), now,
+                                      horizon=SHORT_HORIZON_S)):
+                # 已接近围栏，最低前进占空比也没有足够净空。从实测位置开始卸货。
+                complete = True
+            if not complete:
+                adjusted = self.wall_arrival(leg, .011, now)
+                if adjusted is not None:
+                    leg = adjusted
+                    delta = (leg.point[0] - self.pose[0], leg.point[1] - self.pose[1])
+                    forward, left = local(*delta, leg.yaw)
+                    complete = forward < .011
+            visible_contact = self.blocks_in_front(leg)
+            in_contact = visible_contact or self.opening_cargo() or any(
+                track.crossed or not complete for track in self.occluded_blocks)
+            if in_contact and self.push_travel(leg) > .04:
+                self.push_had_contact = True
+            group_passed = (complete or not in_contact) and self.group_passed(leg)
+            if self.scene_time > self.push_observed_at:
+                self.empty_push_frames = 0 if in_contact else self.empty_push_frames + 1
+                self.push_observed_at = self.scene_time
+            if not in_contact and (complete or self.push_travel(leg) > .06) and not group_passed:
+                if self.empty_push_frames >= 2:
+                    blame_lane = (leg.wall_lane is not None or
+                                  (leg.yaw == NORTH and abs(leg.point[0]) >= SIDE_ENTRY_X))
+                    self.abort(now, '\u8f66\u9053\u5185\u65e0\u53ef\u6536\u7ea2\u5757\uff0c\u6309\u65b0\u4f4d\u7f6e\u91cd\u65b0\u9009\u8def', blame_lane=blame_lane)
+                return ZERO
+            if complete and not (visible_contact or self.occluded_count or self.opening_cargo() or group_passed):
                 return ZERO
         else:
             wall_approach = self.stage == 'wall' and leg.mode == 'transit'
             tolerance = WALL_WAYPOINT_TOLERANCE if wall_approach else WAYPOINT_TOLERANCE
-            # 推送前的最后一段不能容忍「差几厘米没到位」：3.5 cm 的航点容差
-            # 会让车停在物块**前方** 1–3 cm 处，接着原地转向、然后往前推——
-            # 推的全是空气，物块留在原地，而终点判据照样把这条路线记成成功。
-            # 这正是「刚越过分界线就规划下一条路线、根本没推到墙根」的成因。
-            #
-            # 注意两件事：
-            # 1. 中间可能夹一个 `turn`：实际路线是 `transit → turn → push`，
-            #    所以要往后找有没有 push，不能只看下一段；
-            # 2. 必须**覆盖**掉 `wall_approach` 的 3.5 cm，而不是只在
-            #    「尚未判到位」时才收紧——否则 `wall` 阶段永远用宽容差，
-            #    判据等于没写（实测车停在 2.97 cm 处就转进 turn 了）。
-            if self.next_push_index() is not None:
-                tolerance = min(tolerance, PUSH_ENTRY_TOLERANCE)
+            push_entry = self.next_push_index()
+            if push_entry is not None and any(
+                    following.mode != 'turn' for following in self.route.legs[self.leg_index + 1:push_entry]):
+                push_entry = None
+            if push_entry is not None:
+                tolerance = PUSH_ENTRY_TOLERANCE
             if self.unloading():
                 # 卸货后退必须真的退够：通用的 3 cm 航点容差会让车早停 3 cm，
                 # `.25 - .03 = .22` 又掉回「物块还压在车体前沿下面」，等于没卸货。
                 tolerance = min(tolerance, UNLOAD_TOLERANCE)
-            complete = distance < tolerance
+            adjusted = self.wall_arrival(leg, tolerance, now)
+            if adjusted is not None:
+                self.waypoint_progress = None
+                leg = adjusted
+                delta = (leg.point[0] - self.pose[0], leg.point[1] - self.pose[1])
+                distance = math.hypot(*delta)
+            complete = distance < tolerance and not leg.edge
+            if leg.edge and distance < tolerance:
+                return ZERO
+            if not complete and leg.mode in ('transit', 'reposition') and not leg.edge:
+                crossed = self.waypoint_crossing(delta, tolerance)
+                if crossed is False:
+                    return ZERO
+                if crossed is True:
+                    if not self.can_continue_after_waypoint(push_entry):
+                        self.abort(now, '已越过航点，从实测位置重新规划', blame_lane=False)
+                        return ZERO
+                    complete = True
         if complete:
+            if tracking_intake and (pushing or leg.collects) and any(
+                    track.crossed and track.confirmed_at is None for track in self.occluded_blocks):
+                return ZERO
+            self.wall_probe = None
+            self.waypoint_progress = None
+            self.turn_progress = None
             unloading = self.unloading()
             if pushing:
+                self.route_misses = self.missed_group_blocks(leg)
                 self.retreat_from_contact(leg)
+            if tracking_intake:
+                self.remember_intake()
             self.leg_index += 1
             self.progress_pose, self.progress_time = self.pose, now
             self.recover_count, self.recover_until = 0, -math.inf
             if unloading:
                 # 倒车卸货段走完：物块已经被退到车体前面（墙根）。
-                self.unload_done(now)
+                self.unload_done(now, leg.yaw)
             if self.leg_index == len(self.route.legs):
                 reason = '已换站位，按新画面规划' if leg.mode == 'reposition' else '推送结束，按新画面复查剩余红块'
-                self.update_carry_estimate()
-                self.finish(now, reason)
+                self.finish_sweep(now, reason)
             return ZERO
         turn_duty = correction(error, .03, 3)
         # 卡住的判据要宽：车只要还在动就别判死。机器人被块堆、围栏轻微顶住是
         # 常态，2.6 s / 2.5 cm 这种门槛会把「慢但确实在挪」的情况也判成失败。
-        if pushing:
+        if pushing or collecting:
             progress, _ = local(self.pose[0] - self.progress_pose[0], self.pose[1] - self.progress_pose[1], leg.yaw)
             moved = progress > .010
+        elif leg.mode == 'turn':
+            moved = abs(wrap(leg.yaw - self.progress_pose[2])) - abs(error) > .05
         else:
-            moved = (math.dist(self.pose[:2], self.progress_pose[:2]) > .015 or
-                     abs(wrap(self.pose[2] - self.progress_pose[2])) > .05)
+            moved = math.dist(self.progress_pose[:2], leg.point) - distance > .012
         if moved:
             self.progress_pose, self.progress_time = self.pose, now
         elif now - self.progress_time > (STALL_PUSH_S if pushing else STALL_TRANSIT_S):
-            # 先脱困再判死：原地小幅后退/转身换个接触点，同一路线继续试。
-            # 只有连续脱困 RECOVER_LIMIT 次仍然不动，才丢弃这条路线。
-            self.recover_count += 1
-            if self.recover_count > RECOVER_LIMIT:
-                self.recover_count = 0
-                self.abort(now, '路线进度停滞，停车并重新选择')
-                return ZERO
-            self.recover_until = now + RECOVER_S
-            self.recover_duty = self.recovery_duty(pushing)
-            self.progress_pose, self.progress_time = self.pose, now
-            self.event(now, f'路线进度停滞，原地脱困（第 {self.recover_count}/{RECOVER_LIMIT} 次）')
-            return self.recover_duty
+            return self.start_recovery(now)
         if leg.mode == 'turn':
             # 执行阶段比规划阶段多给 50% 余量：规划是按目标点算过的，实车到位
             # 后可能偏几厘米，同一判据翻脸就会把已经在转的车又停下重来。
@@ -1440,13 +2235,25 @@ class SweepPolicy(CompetitionPolicy):
                                    tolerance=TURN_SWEEP_TOLERANCE * 1.5):
                 self.abort(now, '围栏限制转向，换站位后重新选择', blame_lane=False)
                 return ZERO
+            if self.stage == 'opening' and abs(error) <= OPENING_TURN_PULSE_ANGLE:
+                return self.opening_turn_pulse(now, error)
             # 快转到位时减速，避免转过头来回摆：误差 < 0.35 rad 用最低占空比，
             # 否则用 TURN_DUTY。全向底盘原地转的角速度约 2.8 rad/s，不减速就会
             # 「转过去 → 转回来」来回抖。
             self.short_motion = abs(error) < .35
             duty = MIN_WHEEL_PWM if self.short_motion else TURN_DUTY
-            return (0, 0, duty if error > 0 else -duty)
-        if pushing:
+            command = (0, 0, duty if error > 0 else -duty)
+            if self.stage == 'opening':
+                self.turn_pulse_duty = command
+            return command
+        if pushing or collecting:
+            self.row_front_contact = True
+            target = self.nearby_intake(leg)
+            if target is not None and (duty := self.intake_command(now, leg, target)) is not None:
+                return duty
+            if collecting:
+                self.short_motion = True
+                return (MIN_WHEEL_PWM, 0, 0)
             # 航向偏了先纠正，不要丢弃整条路线。以前偏 0.34 rad（19°）就 abort，
             # 而修正量只给 ±3，等于「偏一点就把整条路线扔掉重规划」——实机上就
             # 表现为「走完一个点又换一条路线」。现在把转向量按偏差放大到 ±12，
@@ -1455,14 +2262,28 @@ class SweepPolicy(CompetitionPolicy):
                 self.abort(now, '推送航向偏离过大，停车并重新选择', blame_lane=False)
                 return ZERO
             turn_duty = correction(error, .03, min(12, max(3, int(abs(error) * 30))))
-            self.row_front_contact = True
-            left_duty = correction(left, .01, 3)
+            # 抵消车头偏角造成的横漂，再收回 Tag 到计划中心线的距离。
+            lateral_limit = MAX_LATERAL_DUTY - abs(turn_duty)
+            left_error = left if abs(left) > .004 else 0.
+            left_speed = left_error * 1.3 + .27 * math.sin(error)
+            if self.stage == 'opening':
+                turn_duty = correction(error, .06, 3)
+                lateral_limit = 12
+                left_error = left if abs(left) > .008 else 0.
+                left_speed = left_error * .9 + .27 * math.sin(error)
+            left_duty = round(clamp(left_speed / .0038, -lateral_limit, lateral_limit))
             duty = MIN_WHEEL_PWM + abs(left_duty) + abs(turn_duty)
             self.short_motion = min(forward, wall_space) < .06
             return (duty, left_duty, turn_duty)
         forward, left = local(*delta, self.pose[2])
         self.short_motion = distance < .08
-        forward_first = abs(forward) >= abs(left)
+        if leg.forward_only and forward <= 0.:
+            self.abort(now, '已偏离开局直行航点，按实测位置重新规划', blame_lane=False)
+            return ZERO
+        if leg.collects and forward > 0. and (target := self.nearby_intake(leg)) is not None:
+            if (duty := self.intake_command(now, leg, target)) is not None:
+                return duty
+        forward_first = leg.forward_only or abs(forward) >= abs(left)
         # 靠近航点（或拐角）时减速：全向平移没有转弯半径，全速冲过去就会越过
         # 航点再倒回来找，观感是「到点顿一下」。`distance` 是本段剩余距离；
         # 如果下一段是转向，拐点前也该慢下来，所以再看一眼下一段。
@@ -1473,7 +2294,7 @@ class SweepPolicy(CompetitionPolicy):
                 remaining = min(remaining, distance)
         duty = transit_duty(forward, left, turn_duty, forward_first=forward_first,
                             short=self.short_motion, remaining=remaining)
-        if (min(abs(forward), abs(left)) > .012
+        if (not leg.forward_only and min(abs(forward), abs(left)) > .012
                 and not self.safe(estimate_motion(duty), now, horizon=SHORT_HORIZON_S)):
             self.short_motion = True
             # 载物时不许「换主轴蟹行」凑合：那正是把物块倒出来的动作。先原地转头，

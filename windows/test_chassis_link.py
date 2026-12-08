@@ -21,7 +21,7 @@ from chassis_link import (CAPS_CACHE_TTL_S, CHASSIS_CAPS, FULL_PWM_STREAM_CAPS, 
                           HOLD_RELEASE_CAPS, MANUAL_CAPS, MODE_RETRY_S,
                           REARM_TIMEOUT_S, SPEED_STREAM_CAPS, STREAM_CAPS, STREAM_RENEW_INTERVAL_S,
                           WATCHDOG_STOP_LIMIT, WATCHDOG_WINDOW_S, ChassisError, ChassisLink,
-                          bluetooth_ports)  # noqa: E402
+                          SlipMonitor, bluetooth_ports)  # noqa: E402
 
 
 class FakeFirmware:
@@ -1414,6 +1414,104 @@ class BluetoothPortFilterTest(unittest.TestCase):
                                return_value=self.fake_comports(self.REAL, other,
                                                                self.PLACEHOLDER)):
             self.assertEqual(bluetooth_ports(), ["COM6", "COM9"])
+
+
+class TelemetryTest(unittest.TestCase):
+    """20 Hz 遥测解析：主机唯一能看到的轮速来源。
+
+    比赛用开环 `MECANUM_STREAM`，固件原本在开环下不测速，TLM 实测列全是 0，
+    主机拿不到任何轮速（做不了打滑检测，也标不出「占空比→轮速」）。
+    """
+
+    def setUp(self):
+        self.now = 1.
+        self.link = ChassisLink("FAKE", clock=lambda: self.now)
+
+    def test_a_well_formed_line_is_parsed(self):
+        self.link._handle_line(
+            "TLM 1234 3000 3000 3000 3000 2900 3050 3100 2950 68 4 4 68", self.now)
+        self.assertEqual(self.link.telemetry,
+                         (1234, 3000, 3000, 3000, 3000, 2900, 3050, 3100, 2950, 68, 4, 4, 68))
+        self.assertEqual(self.link.wheel_speed(), (2900, 3050, 3100, 2950))
+
+    def test_a_bad_line_is_dropped_without_raising(self):
+        """遥测是观测数据，坏一行不能把链路判死（strict 也不抛）。"""
+        self.link._handle_line("TLM 1 2 3", self.now)
+        self.link._handle_line("TLM a b c d e f g h i j k l m", self.now)
+        self.assertIsNone(self.link.telemetry)
+        self.link._handle_line(
+            "TLM 9 0 0 0 0 100 100 100 100 68 4 4 68", self.now)
+        self.assertEqual(self.link.wheel_speed(), (100, 100, 100, 100))
+
+    def test_telemetry_is_requested_after_the_handshake(self):
+        """固件默认关遥测、模式切换也会关，所以握手完成时要显式打开一次。"""
+        sent = []
+        peer = FakeFirmware()
+        self.link._device = peer
+        self.link._telemetry_enabled = True
+        self.link._phase = "STATUS"
+        self.link._handle_line("STOPPED ALL", self.now)
+        self.assertTrue(self.link.ready)
+        self.assertIn("TELEM 1", peer.sent)
+
+    def test_telemetry_is_not_requested_unless_asked(self):
+        self.assertNotIn("TELEM 1", self.link.events)
+        self.assertFalse(self.link._telemetry_enabled)
+
+
+class SlipMonitorTest(unittest.TestCase):
+    """打滑/空转/被顶住检测：用同占空比档位的历史中位数做相对判据。"""
+
+    def setUp(self):
+        self.monitor = SlipMonitor()
+
+    def feed(self, speeds, duty=(68, 68, 68, 68), times=6):
+        for _ in range(times):
+            status = self.monitor.update(duty, speeds)
+        return status
+
+    def test_normal_rolling_is_not_flagged(self):
+        status = self.feed((5000, 5000, 5000, 5000))
+        self.assertEqual(set(status.values()), {"ok"})
+
+    def test_a_spinning_wheel_is_flagged_as_slip(self):
+        """轮子架空/地面太滑：同一占空比下轮速明显偏高。"""
+        self.feed((5000, 5000, 5000, 5000))
+        status = self.monitor.update((68, 68, 68, 68), (9000, 5000, 5000, 5000))
+        self.assertEqual(status["A"], "slip")
+        self.assertEqual(status["B"], "ok")
+
+    def test_a_blocked_wheel_is_flagged_as_stall(self):
+        """被墙/物块顶住：给了占空比但轮速几乎不涨。"""
+        self.feed((5000, 5000, 5000, 5000))
+        status = self.monitor.update((68, 68, 68, 68), (5000, 500, 5000, 5000))
+        self.assertEqual(status["B"], "stall")
+
+    def test_no_judgement_before_the_baseline_exists(self):
+        """样本不足时不判，避免刚起步就误报。"""
+        status = self.monitor.update((68, 68, 68, 68), (9000, 9000, 9000, 9000))
+        self.assertEqual(set(status.values()), {"ok"})
+
+    def test_below_the_deadband_is_idle_not_stall(self):
+        """60% 以下轮子本来就可能不转，不能判成被顶住。"""
+        status = self.monitor.update((60, 60, 60, 60), (0, 0, 0, 0))
+        self.assertEqual(set(status.values()), {"idle"})
+        self.assertEqual(self.monitor.describe(status), "")
+
+    def test_abnormal_samples_do_not_poison_the_baseline(self):
+        """打滑读数不能进样本，否则中位数被自己带歪、再也判不出来。"""
+        self.feed((5000, 5000, 5000, 5000))
+        for _ in range(10):
+            self.monitor.update((68, 68, 68, 68), (9000, 5000, 5000, 5000))
+        status = self.monitor.update((68, 68, 68, 68), (9000, 5000, 5000, 5000))
+        self.assertEqual(status["A"], "slip")
+
+    def test_describe_names_the_faulty_wheels(self):
+        text = self.monitor.describe({"A": "slip", "B": "ok", "C": "stall", "D": "ok"})
+        self.assertIn("A", text)
+        self.assertIn("C", text)
+        self.assertNotIn("B", text)
+        self.assertEqual(self.monitor.describe({"A": "ok"}), "")
 
 
 if __name__ == "__main__":

@@ -31,8 +31,8 @@ ACTIONS = {
 }
 
 
-def enable_menu_color():
-    if os.environ.get('ROBOT_MENU_COLOR') != '1' or not sys.stdout.isatty():
+def enable_console_color():
+    if not sys.stdout.isatty():
         return False
     if os.name != 'nt':
         return True
@@ -56,11 +56,15 @@ def enable_menu_color():
     return True
 
 
-MENU_COLOR = enable_menu_color()
+MENU_COLOR = os.environ.get('ROBOT_MENU_COLOR') == '1' and enable_console_color()
 
 
 def menu_text(text, color):
     return f'\x1b[1;{color}m{text}\x1b[0m' if MENU_COLOR else text
+
+
+def saved_text(text):
+    return f'\x1b[1;32m{text}\x1b[0m' if enable_console_color() else text
 
 
 def has_encoder_calibration():

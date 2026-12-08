@@ -10,7 +10,7 @@ WAIT_REASONS = {
     "field calibration unavailable": "缺少可用的四角标定。当前为像素识别，可用菜单 1 标定。",
     "frame size differs from calibration": "当前画面尺寸与标定不一致。核对画面旋转和分辨率，必要时用菜单 1 重做标定。",
     "field seam missing (yellow top, blue bottom)": "未找到可靠的蓝黄分界线。检查两区是否入镜、黄区是否在上方。",
-    "tag outside field": "已识别 Tag，车位超出标定场地。",
+    "tag outside field": "Tag 投影超出贴边视差范围，请核对取景和四角标定。",
     "waiting for selected home side": "等待按已选己方颜色处理的新画面。",
     "pose jump or gap": "位姿跳变或有效帧间隔过长。等待车辆停稳及连续新位姿。",
     "invalid scene geometry": "场地或车位数据未通过策略校验。请核对取景和标定。",

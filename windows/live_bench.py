@@ -28,7 +28,7 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from bench_check import annotate as annotate_bench, find_tag          # noqa: E402
-from daily_tools import menu_text                                     # noqa: E402
+from daily_tools import menu_text, saved_text                         # noqa: E402
 from red_blocks import detect_red_blocks, filter_by_size_mm, load_red_config  # noqa: E402
 from tag_detector import TAG_ID                                      # noqa: E402
 from usb_camera import UsbCamera                                     # noqa: E402
@@ -270,7 +270,7 @@ def main() -> int:
         print(f"耗时：tag P50 {pct(tag_times, 50):.1f} ms / P95 {pct(tag_times, 95):.1f} ms；"
               f"红块 P50 {pct(block_times, 50):.1f} / P95 {pct(block_times, 95):.1f} ms")
         print(f"PC age：P50 {pct(ages, 50):.0f} ms / P95 {pct(ages, 95):.0f} ms")
-        print(f"结果文件：{out_dir}")
+        print(saved_text(f"结果文件：{out_dir}"))
         passed = rate >= args.min_rate
         verdict = "通过" if passed else "未通过"
         print(menu_text(f"判定：tag 检出率 {rate * 100:.1f}% -> {verdict}", 32 if passed else 31))

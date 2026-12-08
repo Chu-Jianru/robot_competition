@@ -28,6 +28,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from daily_tools import saved_text                     # noqa: E402
 from field_view import calibrate_image, save_preview  # noqa: E402
 from field_vision import floor_geometry               # noqa: E402
 from tag_detector import TAG_ID                           # noqa: E402
@@ -300,9 +301,8 @@ def main() -> int:
             cv2.imshow(window, preview)
 
             if now - last_report >= 1.0:
-                parts = [f"{width}x{height}", f"{fps_now:4.1f} fps",
-                         f"PC age={age_ms:5.0f} ms", f"saved={saved}"]
                 if args.bench:
+                    parts = []
                     if bench_stats.get("scale"):
                         parts.append(f"tag {bench_stats['side_px']:.1f}px -> {bench_stats['scale']:.3f} mm/px")
                         if bench_stats.get("median_mm"):
@@ -316,9 +316,7 @@ def main() -> int:
                             parts.append(f"blocks=0 (x{bench_stats['rejected']} of {bench_stats['candidates']})")
                     else:
                         parts.append(f"tag: not found | red={bench_stats.get('blocks', 0)} (px)")
-                if args.config and not args.bench:
-                    parts.append("tag x=%.1f y=%.1f h=%.1f" % pose if pose else reason)
-                print(" | ".join(parts))
+                    print(" | ".join(parts))
                 last_report = now
                 frames_since_report = 0
 
@@ -340,7 +338,7 @@ def main() -> int:
                 except OSError as error:
                     print(f"照片保存失败，预览继续：{error}", flush=True)
                     continue
-                print(f"已保存 {raw_path}")
+                print(saved_text(f"已保存 {raw_path}"))
                 if canvas_extra is not None:
                     marked_path = args.out / f"hi_{stamp}_marked.png"
                     ok, buf = cv2.imencode(".png", canvas_extra)
@@ -349,7 +347,7 @@ def main() -> int:
                             buf.tofile(str(marked_path))
                         except OSError as error:
                             print(f"标注图保存失败，预览继续：{error}", flush=True)
-                        print(f"已保存 {marked_path}")
+                        print(saved_text(f"已保存 {marked_path}"))
                 saved += 1
                 if args.calibrate_out:
                     try:

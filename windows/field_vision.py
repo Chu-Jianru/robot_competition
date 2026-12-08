@@ -36,6 +36,9 @@ def find_seam(blue, yellow):
     north_band = slice(height // 4, height // 2)
     south_band = slice(3 * height // 5, 4 * height // 5)
     seams = []
+    sustained_seams = []
+    run = max(3, round(height * .008)) | 1
+    kernel = np.ones(run, dtype=np.int16)
     for x in np.linspace(.08, .92, 9) * width:
         half = width // 30
         band = slice(int(x) - half, int(x) + half)
@@ -47,11 +50,40 @@ def find_seam(blue, yellow):
         south = np.flatnonzero(b[lo:hi] > .65)
         north = np.flatnonzero(y[lo:hi] > .65)
         if south.size and north.size and 0 < south[0] - north[-1] <= height * .03:
-            seams.append(lo + (south[0] + north[-1]) / 2)
+            measured = lo + (south[0] + north[-1]) / 2
+            seams.append(measured)
+            sustained_seams.append(measured)
+            continue
+        # The tape, a shadow or a few isolated pixels can interrupt the strict edge.
+        # Use two sustained colour runs from this frame, still requiring the same ordering.
+        south = np.flatnonzero(np.convolve(b[lo:hi] > .55, kernel, 'same') >= run)
+        north = np.flatnonzero(np.convolve(y[lo:hi] > .55, kernel, 'same') >= run)
+        if south.size and north.size and 0 < south[0] - north[-1] <= height * .060:
+            sustained_seams.append(lo + (south[0] + north[-1]) / 2)
+    if len(seams) < 5 or np.ptp(seams) > height * .025:
+        seams = sustained_seams
     if len(seams) < 5 or np.ptp(seams) > height * .025:
         return None
     seam = float(np.median(seams))
     return seam if abs(seam - height / 2) <= height * .025 else None
+
+
+def supports_seam(blue, yellow, seam):
+    """Check current colour on both sides of a recently measured seam."""
+    height, width = blue.shape
+    row = round(seam)
+    inner, outer = round(height * .035), round(height * .12)
+    if not outer <= row < height - outer:
+        return False
+    north, south = slice(row - outer, row - inner), slice(row + inner, row + outer)
+    votes = 0
+    half = max(1, width // 30)
+    for x in np.linspace(.08, .92, 9) * width:
+        band = slice(int(x) - half, int(x) + half)
+        if ((yellow[north, band] != 0).mean() >= .55 and (blue[north, band] != 0).mean() <= .20
+                and (blue[south, band] != 0).mean() >= .55 and (yellow[south, band] != 0).mean() <= .20):
+            votes += 1
+    return votes >= 5
 
 
 def rectified_floor_border(hsv, blue, yellow):
@@ -265,6 +297,7 @@ def _blobs(
             {
                 "xy": (float(center[0]), float(center[1])),
                 "px": (float(px), float(py)),
+                "contour": contour,
                 "side": long,
                 "half": (
                     float(np.max(world_box[:, 0]) - np.min(world_box[:, 0])) / 2.0,
@@ -563,7 +596,8 @@ def _remove_specular_glare(hsv, unknown):
 def _obstacles(hsv, homography, field_src, bias: float, robot_xy, *,
                robot_outline_px=None, robot_outline_pad_px=0,
                floor_seam_px=None, own_evidence_region=None,
-               block_contours=(), shapes: Optional[List] = None) -> Tuple[List[Point], List[Point]]:
+               block_contours=(), shapes: Optional[List] = None,
+               silhouettes: Optional[List] = None) -> Tuple[List[Point], List[Point]]:
     """场地里比物块大、又不是红块和己方色标的物体。车自己身上的绿色和灰铲不算。
 
     所有像素参数（`hsv`、`field_src`、`robot_outline_px`、`own_evidence_region`、
@@ -572,6 +606,7 @@ def _obstacles(hsv, homography, field_src, bias: float, robot_xy, *,
 
     传入 `shapes` 列表时会按同样顺序填入 `(angle, half_long, half_short)`——
     轮廓自身朝向与沿该朝向的半宽高，供可视化画贴合车体的旋转矩形使用。
+    `silhouettes` 收集同一批已通过车体检查的原始轮廓，坐标仍为像素。
     """
     height, width = hsv.shape[:2]
     inside = np.zeros((height, width), np.uint8)
@@ -618,6 +653,8 @@ def _obstacles(hsv, homography, field_src, bias: float, robot_xy, *,
     points = []
     extents = []
     angles = []
+    if silhouettes is not None:
+        silhouettes.clear()
     for blob in _blobs(other, homography, 0.035, 0.40, min_area_px=45.0, required_pixels=dark_core):
         x, y = blob["xy"]
         y -= bias
@@ -626,6 +663,10 @@ def _obstacles(hsv, homography, field_src, bias: float, robot_xy, *,
         # 轮廓自身朝向 & 沿该朝向的半宽高（短边, 长边），仅供可视化。
         short_half, long_half = blob["oriented_half"]
         angles.append((blob["angle"], long_half, short_half))
+        # Narrow dark strips can be inner rails or shadows from the field edge.
+        # Keep their obstacle status, but require a wider body before filtering red at its edge.
+        if silhouettes is not None and short_half >= .0275:
+            silhouettes.append(blob["contour"])
     if shapes is not None:
         shapes.clear()
         shapes.extend(angles)
