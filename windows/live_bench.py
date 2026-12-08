@@ -29,7 +29,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from bench_check import annotate as annotate_bench, find_tag          # noqa: E402
 from daily_tools import menu_text, saved_text                         # noqa: E402
-from red_blocks import detect_red_blocks, filter_by_size_mm, load_red_config  # noqa: E402
+from onnx_blocks import DEFAULT_MODEL, build_live_detector                   # noqa: E402
+from red_blocks import detect_red_blocks, filter_by_size_mm                  # noqa: E402
 from tag_detector import TAG_ID                                      # noqa: E402
 from usb_camera import UsbCamera                                     # noqa: E402
 
@@ -86,8 +87,7 @@ def main() -> int:
     parser.add_argument("--fps", type=int, default=30, help="手机摄像头帧率")
     parser.add_argument("--frames", type=int, default=60)
     parser.add_argument("--timeout", type=float, default=12.0, help="等首帧的秒数")
-    parser.add_argument("--profile", type=Path,
-                        default=Path(__file__).resolve().with_name("red_block_profile.json"))
+    parser.add_argument("--onnx-model", type=Path, default=DEFAULT_MODEL)
     parser.add_argument("--tag-mm", type=float, default=50.0)
     parser.add_argument("--tag-id", type=int, default=TAG_ID)
     parser.add_argument("--min-mm", type=float, default=12.0)
@@ -99,9 +99,8 @@ def main() -> int:
     out_dir = args.out or (Path(__file__).resolve().parent / "captures_hi"
                            / time.strftime("live_%Y%m%d_%H%M%S"))
     out_dir.mkdir(parents=True, exist_ok=True)
-    config = load_red_config(args.profile) if args.profile.exists() else None
+    detector, _ = build_live_detector("auto", args.onnx_model)
     print(f"输出目录：{out_dir}")
-    print(f"红块配置：{args.profile} (exists={args.profile.exists()})")
     print(f"目标：tag id={args.tag_id} 边长 {args.tag_mm:.0f} mm；"
           f"红块毫米筛 {args.min_mm:.0f}–{args.max_mm:.0f} mm；{args.frames} 帧")
 
@@ -156,7 +155,9 @@ def main() -> int:
             tag_pts, tag_id, side_px = find_tag(gray, args.tag_id)
             tag_ms = (time.perf_counter() - tag_started) * 1000
             block_started = time.perf_counter()
-            candidates = detect_red_blocks(image, config)
+            candidates = detector.detect(image) if detector is not None else None
+            if candidates is None:
+                candidates = detect_red_blocks(image)
             block_ms = (time.perf_counter() - block_started) * 1000
 
             scale = args.tag_mm / side_px if tag_pts is not None else None

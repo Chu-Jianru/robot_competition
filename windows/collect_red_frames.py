@@ -36,33 +36,23 @@ from capture_hi import open_camera, rotate                             # noqa: E
 from daily_tools import saved_text                                     # noqa: E402
 from label_boxes import load_store, save_store                         # noqa: E402
 from orientation import decide_rotation, field_rotation                # noqa: E402
-from red_blocks import load_red_config, prelabel_boxes                  # noqa: E402
+from onnx_blocks import build_detector, prelabel_boxes                 # noqa: E402
 
 HERE = Path(__file__).resolve().parent
 DEFAULT_SCRCPY = Path(r"E:\scrcpy\scrcpy-win64-v5.0.1")
-RED_PROFILE = HERE / "red_block_profile.json"
-
-
-def red_pixels(image) -> int:
-    hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
-    mask = (cv2.inRange(hsv, (0, 70, 40), (10, 255, 255)) |
-            cv2.inRange(hsv, (170, 70, 40), (180, 255, 255)))
-    return int(np.count_nonzero(mask))
-
-
 def thumbnail(image) -> np.ndarray:
     return cv2.resize(cv2.cvtColor(image, cv2.COLOR_BGR2GRAY), (160, 120),
                       interpolation=cv2.INTER_AREA)
 
 
-def save_frame(image, red: int, frames_dir: Path, rows: list, start_index: int = 0,
+def save_frame(image, frames_dir: Path, rows: list, start_index: int = 0,
                quality: int = 92) -> str | None:
     name = f"frame_{start_index + len(rows):05d}.jpg"
     ok, buffer = cv2.imencode(".jpg", image, [cv2.IMWRITE_JPEG_QUALITY, quality])
     if not ok:
         return None
     buffer.tofile(str(frames_dir / name))
-    rows.append({"file": name, "wall": round(time.time(), 3), "red_px": red,
+    rows.append({"file": name, "wall": round(time.time(), 3),
                  "width": int(image.shape[1]), "height": int(image.shape[0])})
     return name
 
@@ -108,14 +98,10 @@ def main() -> int:
                         help="手动模式：按 S 存一帧（自动打开预览）")
     parser.add_argument("--interval", type=float, default=0.7, help="定时模式的截帧间隔（秒）")
     parser.add_argument("--seconds", type=float, default=180.0, help="0 表示一直跑到 Q/Ctrl+C")
-    parser.add_argument("--min-red-px", type=int, default=0,
-                        help="红色像素少于此数的帧不存；0 表示不过滤")
     parser.add_argument("--no-dedup", action="store_true", help="不去掉几乎重复的帧")
     parser.add_argument("--show", action="store_true", help="显示预览并允许 Q 提前结束")
     parser.add_argument("--no-prelabel", action="store_true",
-                        help="不预填 HSV 检测框（默认会预填，标注时只需改）")
-    parser.add_argument("--profile", type=Path, default=RED_PROFILE,
-                        help="预填用的红块颜色配置")
+                        help="关闭 ONNX 预填，采集后手动标注")
     parser.add_argument("--out", type=Path,
                         default=HERE / "test_data" / time.strftime("red_train_%Y%m%d"))
     args = parser.parse_args()
@@ -131,7 +117,14 @@ def main() -> int:
         print("手动模式：摆好一批块按 S 存帧，Q 退出")
     else:
         print(f"定时模式：间隔 {args.interval:.2f} s；时长 {args.seconds or '手动'}"
-              f"；红色门槛 {args.min_red_px} px；去重 {'关' if args.no_dedup else '开'}")
+              f"；去重 {'关' if args.no_dedup else '开'}")
+
+    detector = None
+    if not args.no_prelabel:
+        try:
+            detector, _ = build_detector("onnx")
+        except Exception as error:
+            print(f"ONNX 预填不可用，采集后可以手动标注 · {error}", flush=True)
 
     camera, used_size = open_camera(args.scrcpy_dir, args.serial, [args.max_size],
                                      args.fps, 12.0)
@@ -152,35 +145,33 @@ def main() -> int:
 
     saved = 0
     skipped_dup = 0
-    skipped_red = 0
     last_thumb = None
     next_save = time.monotonic()
     started = time.monotonic()
     rows = []
     last_sequence = 0
-    last_image = None
     window = "collect_red_frames | S save | Q quit"
 
-    red_config = None
-    if not args.no_prelabel:
-        red_config = load_red_config(args.profile) if args.profile.exists() else None
-        if red_config is None:
-            print(f"提示：找不到预填配置 {args.profile}，这次不预填框")
     labels_path = frames_dir / "labels.json"
     start_index = next_frame_index(frames_dir)
     if start_index:
         print(f"目录里已有 {start_index} 帧，新帧从 frame_{start_index:05d} 继续编号")
 
-    def store_prediction(name: str, image) -> None:
-        if red_config is None:
-            return
+    def store_prediction(name: str, image) -> int:
+        nonlocal detector
         store = load_store(labels_path)
         entry = store["images"].setdefault(name, {"boxes": [], "reviewed": False})
-        if not entry.get("boxes"):
-            entry["boxes"] = prelabel_boxes(image, red_config)
-        entry["auto"] = True
+        if detector is not None and not entry.get("boxes") and not entry.get("reviewed"):
+            try:
+                entry["boxes"] = prelabel_boxes(image, detector)
+            except Exception as error:
+                print(f"ONNX 预填失败，照片继续保存 · {error}", flush=True)
+                detector = None
+            else:
+                entry.update(auto=True, annotation_source="onnx")
         entry["width"], entry["height"] = int(image.shape[1]), int(image.shape[0])
         save_store(labels_path, store)
+        return len(entry["boxes"])
 
     def write_manifest() -> None:
         """Always write the manifest, even when the window is closed mid-run."""
@@ -195,7 +186,6 @@ def main() -> int:
             "frames": rows,
             "saved": saved,
             "skipped_duplicate": skipped_dup,
-            "skipped_red": skipped_red,
         }
         (args.out / "manifest.json").write_text(
             json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -215,12 +205,9 @@ def main() -> int:
                 continue
             last_sequence = sequence
             image = rotate(frame.to_ndarray(format="bgr24"), args.rotate)
-            last_image = image
-
             if args.manual:
-                red = red_pixels(image)
                 preview = cv2.resize(image, (720, 960))
-                cv2.putText(preview, f"saved={saved} red={red}px  S=save Q=quit", (8, 28),
+                cv2.putText(preview, f"saved={saved}  S=save Q=quit", (8, 28),
                             cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 0), 2)
                 cv2.imshow(window, preview)
                 if cv2.getWindowProperty(window, cv2.WND_PROP_VISIBLE) < 1:
@@ -230,40 +217,31 @@ def main() -> int:
                 if key in (27, ord("q"), ord("Q")):
                     break
                 if key in (ord("s"), ord("S")):
-                    if red < args.min_red_px:
-                        print(f"  红色像素 {red} 低于门槛 {args.min_red_px}，未保存")
-                    else:
-                        name = save_frame(image, red, frames_dir, rows, start_index)
-                        if name:
-                            saved += 1
-                            store_prediction(name, image)
-                            boxes = len(load_store(labels_path)["images"][name]["boxes"])
-                            print(saved_text(f"  已存 {name}（red={red}px，预填 {boxes} 个框）"))
+                    name = save_frame(image, frames_dir, rows, start_index)
+                    if name:
+                        saved += 1
+                        boxes = store_prediction(name, image)
+                        print(saved_text(f"  已存 {name}（预填 {boxes} 个框）"))
                 continue
 
             if now < next_save:
                 continue
             next_save = now + args.interval
-            red = red_pixels(image)
-            if red < args.min_red_px:
-                skipped_red += 1
+            small = thumbnail(image)
+            if (not args.no_dedup and last_thumb is not None
+                    and float(np.mean(cv2.absdiff(small, last_thumb))) < 1.5):
+                skipped_dup += 1
             else:
-                small = thumbnail(image)
-                if (not args.no_dedup and last_thumb is not None
-                        and float(np.mean(cv2.absdiff(small, last_thumb))) < 1.5):
-                    skipped_dup += 1
-                else:
-                    last_thumb = small
-                    name = save_frame(image, red, frames_dir, rows, start_index)
-                    if name:
-                        saved += 1
-                        store_prediction(name, image)
-                        if saved % 10 == 0:
-                            print(saved_text(f"  已存 {saved} 帧（重复跳过 {skipped_dup}，"
-                                             f"红色不足跳过 {skipped_red}）"))
+                last_thumb = small
+                name = save_frame(image, frames_dir, rows, start_index)
+                if name:
+                    saved += 1
+                    store_prediction(name, image)
+                    if saved % 10 == 0:
+                        print(saved_text(f"  已存 {saved} 帧（重复跳过 {skipped_dup}）"))
             if args.show:
                 preview = cv2.resize(image, (720, 720))
-                cv2.putText(preview, f"saved={saved} red={red}px", (8, 28),
+                cv2.putText(preview, f"saved={saved}", (8, 28),
                             cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
                 cv2.imshow("collect_red_frames", preview)
                 if (cv2.waitKey(1) & 0xFF) in (27, ord("q"), ord("Q")):

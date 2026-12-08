@@ -26,7 +26,7 @@ class OnnxBlockDetector:
             raise RuntimeError("需要 onnxruntime：装 .deps 或 pip install onnxruntime") from error
         import onnxruntime as ort
         path = Path(model_path)
-        if not path.exists():
+        if not path.is_file():
             raise RuntimeError(f"找不到模型 {path}；先把 best.onnx 放到 windows/models/")
         providers = (["CUDAExecutionProvider", "CPUExecutionProvider"]
                      if device in ("auto", "gpu") else ["CPUExecutionProvider"])
@@ -84,6 +84,12 @@ def boxes_to_detections(boxes, scores, picked, width: int, height: int):
 DEFAULT_MODEL = Path(__file__).resolve().parent / "models" / "red_block.onnx"
 
 
+def prelabel_boxes(image, detector, min_side=6):
+    """Convert model detections into editable training labels."""
+    return [list(box) for item in detector.detect(image)
+            if (box := item["bbox_px"])[2] >= min_side and box[3] >= min_side]
+
+
 def build_detector(kind: str = "auto", model=DEFAULT_MODEL, device: str = "auto",
                    quiet: bool = False):
     """Build the block detector using the same rule everywhere.
@@ -96,12 +102,11 @@ def build_detector(kind: str = "auto", model=DEFAULT_MODEL, device: str = "auto"
     the signal callers use to fall back to `detect_calibrated_blocks`.
     """
     model = Path(model)
-    use_onnx = kind == "onnx" or (kind == "auto" and model.exists())
-    if not use_onnx:
-        if kind == "onnx":
-            raise RuntimeError(f"找不到模型 {model}；先把 best.onnx 放到 windows/models/")
+    if kind not in ("auto", "onnx"):
+        raise ValueError("红块检测模式仅支持 auto 或 onnx")
+    if kind == "auto" and not model.is_file():
         if not quiet:
-            print("红块检测：HSV（未找到模型或指定了 hsv）", flush=True)
+            print("红块检测：HSV（未找到 ONNX 模型）", flush=True)
         return None, "HSV"
     detector = OnnxBlockDetector(model, imgsz=(1280, 960), device=device)
     if not quiet:
@@ -130,6 +135,8 @@ class LiveBlockDetector:
 
 
 def build_live_detector(kind="auto", model=DEFAULT_MODEL, device="auto"):
+    if kind not in ("auto", "onnx"):
+        raise ValueError("红块检测模式仅支持 auto 或 onnx")
     try:
         detector, label = build_detector(kind, model, device)
     except Exception as error:

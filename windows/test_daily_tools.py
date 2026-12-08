@@ -1,4 +1,4 @@
-"""日常菜单的离线检查：障碍开关切换和菜单 13 的启动参数。"""
+"""日常菜单的离线检查。"""
 
 import io
 import json
@@ -7,6 +7,33 @@ import unittest
 from unittest.mock import patch
 
 import daily_tools
+
+
+class MenuLayoutTest(unittest.TestCase):
+    def test_numbering_and_direct_clusters_entry(self):
+        self.assertEqual(list(daily_tools.ACTIONS), [str(n) for n in range(1, 8)])
+        self.assertEqual(daily_tools.ACTIONS['3'][0], 'task')
+        with (patch.object(daily_tools.subprocess, "run") as run, redirect_stdout(io.StringIO())):
+            run.return_value.returncode = 0
+            self.assertEqual(daily_tools.run_menu_action("4"), 0)
+        args = run.call_args.args[0]
+        self.assertEqual(args[-2:], ["--start-stage", "clusters"])
+        self.assertNotIn("--preview", args)
+
+    def test_clusters_preview_uses_same_start_stage_without_chassis(self):
+        with (patch("builtins.input", return_value="2"),
+              patch.object(daily_tools.subprocess, "run") as run, redirect_stdout(io.StringIO())):
+            run.return_value.returncode = 0
+            self.assertEqual(daily_tools.run_menu_action("5"), 0)
+        self.assertEqual(run.call_args.args[0][-3:], ["--preview", "--start-stage", "clusters"])
+
+    def test_command_line_usb_check_is_still_available_without_preview(self):
+        with (patch("sys.argv", ["daily_tools.py", "--check-phone"]),
+              patch.object(daily_tools, "check_phone", return_value="PHONE") as check,
+              patch.object(daily_tools.subprocess, "run") as run):
+            self.assertEqual(daily_tools.main(), 0)
+        check.assert_called_once_with(report_success=True)
+        run.assert_not_called()
 
 
 class ObstacleSwitchTest(unittest.TestCase):
@@ -44,7 +71,7 @@ class ObstacleSwitchTest(unittest.TestCase):
             with redirect_stdout(out):
                 daily_tools.show_menu()
         text = out.getvalue()
-        self.assertIn("14  切换障碍（对方车体）检测开关", text)
+        self.assertIn("7  切换障碍（对方车体）检测开关", text)
         self.assertIn("障碍检测 已关闭", text)
 
 
@@ -55,11 +82,11 @@ class KeyboardLaunchTest(unittest.TestCase):
         self.assertEqual(args[-2:], ["--rotate", "90"])
         self.assertIn(str(daily_tools.SCRCPY), args)
 
-    def test_menu_13_launches_the_keyboard_without_a_second_prompt(self):
+    def test_keyboard_launches_without_a_second_prompt(self):
         with (patch("builtins.input") as prompt, patch.object(daily_tools.subprocess, "run") as run,
               redirect_stdout(io.StringIO())):
             run.return_value.returncode = 0
-            self.assertEqual(daily_tools.run_menu_action("13"), 0)
+            self.assertEqual(daily_tools.run_menu_action("6"), 0)
         prompt.assert_not_called()
         run.assert_called_once_with(daily_tools.command("keyboard"), cwd=daily_tools.ROOT)
 
@@ -129,26 +156,26 @@ class CameraChannelTest(unittest.TestCase):
 
 
 class BluetoothProbeLaunchTest(unittest.TestCase):
-    def test_menu_15_runs_the_probe_without_touching_the_camera(self):
+    def test_probe_command_does_not_touch_the_camera(self):
         args = daily_tools.command("bluetooth-probe")
         self.assertTrue(args[-1].endswith("probe_bluetooth.py"))
         self.assertNotIn("--camera", args)
         self.assertNotIn("--scrcpy-dir", args)
 
-    def test_menu_15_launches_without_a_second_prompt(self):
-        with (patch("builtins.input") as prompt, patch.object(daily_tools.subprocess, "run") as run,
-              redirect_stdout(io.StringIO())):
+    def test_probe_remains_available_from_the_command_line(self):
+        with (patch("sys.argv", ["daily_tools.py", "--action", "bluetooth-probe"]),
+              patch.object(daily_tools.subprocess, "run") as run, redirect_stdout(io.StringIO())):
             run.return_value.returncode = 0
-            self.assertEqual(daily_tools.run_menu_action("15"), 0)
-        prompt.assert_not_called()
+            self.assertEqual(daily_tools.main(), 0)
         run.assert_called_once_with(daily_tools.command("bluetooth-probe"), cwd=daily_tools.ROOT)
 
-    def test_menu_lists_the_probe(self):
+    def test_daily_menu_omits_maintenance(self):
         with patch.object(daily_tools, "obstacles_enabled", return_value=True):
             out = io.StringIO()
             with redirect_stdout(out):
                 daily_tools.show_menu()
-        self.assertIn("15  蓝牙握手静止探针（不驱动电机）", out.getvalue())
+        self.assertNotIn("底盘标定和蓝牙诊断", out.getvalue())
+        self.assertNotIn("编码器运动标定", out.getvalue())
 
 
 if __name__ == "__main__":

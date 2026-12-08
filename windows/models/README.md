@@ -1,6 +1,6 @@
 # 红块推理模型
 
-[red_block.onnx](red_block.onnx) 由 YOLO 训练导出，随仓库保存。模型来源、训练数据限制与检测器对比见 [训练说明](../../training/README.md)。任务入口 `--detector auto` 在模型存在时使用 ONNX，缺失时回退 HSV。
+[red_block.onnx](red_block.onnx) 由 YOLO 训练导出，随仓库保存。模型来源和训练数据限制见 [训练说明](../../training/README.md)。任务入口 `--detector auto` 在模型存在时使用 ONNX，模型缺失、加载失败或推理报错时回退 HSV。
 
 ## 本机推理
 

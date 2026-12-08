@@ -94,7 +94,7 @@ POSE_JUMP_LIMIT = 2
 
 
 class TaskState(str, Enum):
-    """菜单 10 的显式状态。
+    """自主清扫任务的显式状态。
 
     以前这些状态只能从 ``started/paused/ready`` 等布尔量的组合里推出来，
     空转时无法从日志判断到底停在哪一步。现在每次转移都写进诊断日志。
@@ -569,12 +569,18 @@ def observe(image, calib, stamp, stats=None, detector=None, *, home_side="blue",
     yellow = cv2.inRange(field_hsv, *HSV["yellow"])
     seam = find_seam(blue, yellow)
     seam_measured_at = stamp
+    seam_source = None
+    # Farther from the calibrated line, both floor colours can still be visible
+    # when a vehicle, glare or tape hides the transition itself.
+    if seam is None and calib.seam_px is not None and supports_seam(blue, yellow, calib.seam_px,
+                                                                  outer_fraction=.18):
+        seam, seam_measured_at, seam_source = calib.seam_px, -math.inf, "calibration"
     if seam is None and previous_scene is not None and previous_scene.get("valid"):
         last_seam = previous_scene.get("seam_px")
         last_measurement = previous_scene.get("seam_measured_at", -math.inf)
         if (last_seam is not None and 0. < stamp - last_measurement <= SEAM_HOLD_S
                 and supports_seam(blue, yellow, last_seam)):
-            seam, seam_measured_at = last_seam, last_measurement
+            seam, seam_measured_at, seam_source = last_seam, last_measurement, "held"
     markers, tag_error = visible_tags(view, tag_id)
     if tag_error:
         scene["tag_error"] = tag_error
@@ -759,8 +765,8 @@ def observe(image, calib, stamp, stats=None, detector=None, *, home_side="blue",
                  tag_corners_px=tags[0]["corners_px"])
     if wall_projection:
         scene["tag_wall_projection"] = True
-    if seam_measured_at != stamp:
-        scene["seam_source"] = "held"
+    if seam_source:
+        scene["seam_source"] = seam_source
     if recovered_tag:
         scene["tag_source"] = "source_roi"
     return scene, marked, "vision ready"
@@ -811,40 +817,50 @@ class VisionWorker:
                     continue
                 last = sequence
                 began = self.clock()
-                image = frame.to_ndarray(format="bgr24")
-                waiting_rotation = False
-                if self.rotation is not None:
-                    image = rotate(image, self.rotation)
-                elif self.calib is not None:
-                    if auto_rotation is None:
-                        votes.append(field_rotation(image))
-                        chosen = decide_rotation(votes)
-                        if chosen is not None and votes.count(chosen) >= 3:
-                            auto_rotation = chosen
-                            print(f"自动判定朝向：逆时针 {chosen}°（黄区在上）", flush=True)
-                    waiting_rotation = auto_rotation is None
-                    if not waiting_rotation:
-                        image = apply_rotation(image, auto_rotation)
-                scene, marked, label = observe(image, None if waiting_rotation else self.calib, stamp,
-                                               detector=self.detector, home_side=self.home_side,
-                                               detect_obstacles=self.detect_obstacles,
-                                               previous_scene=self.held)
-                if waiting_rotation:
-                    label = "waiting for field orientation"
+                try:
+                    image = frame.to_ndarray(format="bgr24")
+                    waiting_rotation = False
+                    if self.rotation is not None:
+                        image = rotate(image, self.rotation)
+                    elif self.calib is not None:
+                        if auto_rotation is None:
+                            votes.append(field_rotation(image))
+                            chosen = decide_rotation(votes)
+                            if chosen is not None and votes.count(chosen) >= 3:
+                                auto_rotation = chosen
+                                print(f"自动判定朝向：逆时针 {chosen}°（黄区在上）", flush=True)
+                        waiting_rotation = auto_rotation is None
+                        if not waiting_rotation:
+                            image = apply_rotation(image, auto_rotation)
+                    scene, marked, label = observe(image, None if waiting_rotation else self.calib, stamp,
+                                                   detector=self.detector, home_side=self.home_side,
+                                                   detect_obstacles=self.detect_obstacles,
+                                                   previous_scene=self.held)
+                    if waiting_rotation:
+                        label = "waiting for field orientation"
+                    # Invalid frames do not advance the tracker.
+                    if self.stabilizer is not None and scene["valid"]:
+                        side = scene["home_side"]
+                        if tracked_side != side:
+                            self.stabilizer.reset()
+                        tracked_side = None  # Reset on the next valid frame if the update fails.
+                        scene["observed_blocks"] = scene["blocks"]
+                        scene["blocks"] = self.stabilizer.update(scene["blocks"], stamp)
+                        tracked_side = side
+                    if self.keep_source:
+                        scene["source_image"] = image
+                except Exception as error:
+                    # Keep the old image for display, with an invalid scene for this frame.
+                    # A broken frame must neither terminate the worker nor extend the last pose.
+                    label = "vision frame failed"
+                    scene = dict(stamp=stamp, valid=False, robot=None, blocks=[], obstacles=[],
+                                 vision_frame_error=f"{type(error).__name__}: {error}")
+                    marked = (self.display_latest[1] if self.display_latest is not None
+                              else np.zeros((720, 720, 3), np.uint8))
                 scene["vision_timing_ms"] = (round(1000 * (began - stamp)),
                                              round(1000 * (self.clock() - began)))
-                self.rejected_label = None if scene["valid"] else label
-                # Merge over-split halves, drop one-frame ghosts and smooth the
-                # centres. Invalid frames do not advance the tracker, so a short
-                # vision gap does not erase blocks that are still there.
-                if self.stabilizer is not None and scene["valid"]:
-                    if tracked_side != scene["home_side"]:
-                        self.stabilizer.reset()
-                        tracked_side = scene["home_side"]
-                    scene["observed_blocks"] = scene["blocks"]
-                    scene["blocks"] = self.stabilizer.update(scene["blocks"], stamp)
-                if self.keep_source:
-                    scene["source_image"] = image
+                detail = scene.get("vision_frame_error")
+                self.rejected_label = (f"{label}: {detail}" if detail else label) if not scene["valid"] else None
                 self.display_latest = (scene, marked, label)
                 selected, self.held = latest_scene(scene, self.held)
                 # Hold the previous display together with its scene through a short vision gap.
@@ -1140,7 +1156,8 @@ def run(args, calib, drive):
     # Share the finer clock across frame stamps, planning and serial deadlines.
     clock = time.perf_counter
     duration = getattr(args, "duration", DURATION) or math.inf
-    policy = SweepPolicy(duration=duration)
+    start_stage = getattr(args, "start_stage", "opening")
+    policy = SweepPolicy(duration=duration, start_stage=start_stage)
     vision = task_vision(args, calib, detect_obstacles=args.obstacles, clock=clock)
     camera = vision.camera
     stream_trace = deque(maxlen=400)
@@ -1200,6 +1217,8 @@ def run(args, calib, drive):
             last_state = state
     policy_side = None
     last_scene = None
+    last_frame = None
+    last_observed_stamp = None
     stable = 0
     jump_frames = 0            # 连续位姿跳变的帧数，见 POSE_JUMP_LIMIT
     last_notice = None
@@ -1213,7 +1232,7 @@ def run(args, calib, drive):
     diagnostics.add(diagnostics.began, f"{mode} | detector={backend} | obstacles={args.obstacles}")
     try:
         if not args.obstacles:
-            print("障碍检测开关关闭：不识别、也不避让对方车体（菜单 14 可打开）。", flush=True)
+            print("障碍检测开关关闭：不识别、也不避让对方车体（主菜单 7 可打开）。", flush=True)
         camera.start()
         vision.thread.start()
         if link:
@@ -1240,6 +1259,9 @@ def run(args, calib, drive):
             snapshot = vision.display_latest
             scene, frame, label = snapshot if snapshot is not None else (None, waiting, "waiting for camera")
             snapshot_scene[0] = scene
+            observed_stamp = scene["stamp"] if scene is not None else None
+            new_observation = observed_stamp != last_observed_stamp
+            last_observed_stamp = observed_stamp
             valid = not vision_problem and fresh(scene, now)
             if vision_problem:
                 label = str(vision_problem)
@@ -1250,23 +1272,29 @@ def run(args, calib, drive):
                 valid = False
                 label = "waiting for selected home side"
             running = started is not None and not paused
-            if running and valid and scene is not last_scene and pose_changed_too_fast(scene, last_scene):
-                # 单帧位姿跳变（tag 偶发误识别、曝光抖动）不值得暂停：只丢这一帧，
-                # 继续用上一帧位姿，下一帧再判。连续 POSE_JUMP_LIMIT 帧都跳才停车。
-                # 2026-12-01 03:15 那局，一次单帧跳变触发暂停、随后蓝牙重连，
-                # 一次就吃掉 17.6 s（全程 20%）。
-                jump_frames += 1
-                if jump_frames >= POSE_JUMP_LIMIT:
+            holding_scene = False
+            if running and not vision_problem:
+                if (valid and last_scene is not None and scene is not last_scene
+                        and pose_changed_too_fast(scene, last_scene)):
+                    # 主循环会多次读取同一相机帧，只在新帧上累计跳变。
+                    jump_frames += int(new_observation)
                     valid = False
                     label = "pose jump or gap"
-                elif last_scene is not None:
-                    scene = last_scene         # 用上一帧继续，丢弃这一帧
+                    can_hold = jump_frames < POSE_JUMP_LIMIT
+                else:
+                    if new_observation:
+                        jump_frames = 0
+                    can_hold = scene is not None and not scene["valid"]
+                if can_hold and fresh(last_scene, now):
+                    # 只复用经过任务检查的场景，避免把上一张跳变帧用作定位。
+                    scene, frame = last_scene, last_frame
+                    valid = holding_scene = True
             else:
                 jump_frames = 0
             if valid and scene is not last_scene:
                 side = scene["home_side"]
                 if not running and policy_side != side:
-                    policy = SweepPolicy(duration=duration)
+                    policy = SweepPolicy(duration=duration, start_stage=start_stage)
                     policy_side = side
                 if not running and can_start(scene):
                     contiguous = fresh(last_scene, now)
@@ -1277,7 +1305,7 @@ def run(args, calib, drive):
                     stable = stable + 1 if steady else 1
                 elif not running:
                     stable = 0
-                last_scene = scene
+                last_scene, last_frame = scene, frame
                 policy.update(scene)
             if valid and not policy.valid:
                 valid = False
@@ -1310,7 +1338,7 @@ def run(args, calib, drive):
                 diagnostics.add(now, event, scene, rejected=vision.rejected_label,
                                 detail=f"{pause_reason} | 第 {pause_count} 次暂停")
                 # Require fresh observations after the stop before re-arming.
-                last_scene = scene
+                last_scene, last_frame = scene, frame
                 resume_at = None
                 set_state(TaskState.PAUSED, pause_reason, scene)
             # 比赛期间无人干预：只要链路异常就安排自动重连，不限于「刚暂停」那一帧
@@ -1456,21 +1484,22 @@ def run(args, calib, drive):
                     short = policy.short_motion
                     wall_pulse = getattr(policy, 'wall_pulse', False) is True
                     horizon = WALL_HORIZON_S if wall_pulse else (SHORT_HORIZON_S if short else MOTION_HORIZON_S)
-                    latest = vision.display_latest[0]
                     after_plan = clock()
                     turn_cutoff = getattr(policy, 'turn_pulse_until', None) if wall_pulse else None
                     if not isinstance(turn_cutoff, (int, float)):
                         turn_cutoff = None
                     end = motion_deadline(scene, after_plan, started, duration, short=short, wall_pulse=wall_pulse,
                                           turn_cutoff=turn_cutoff)
+                    if holding_scene:
+                        end = min(end, scene["stamp"] + MAX_AGE)
                     active_outputs = set(link.stream_outputs)
                     if queued_output is not None:
                         active_outputs.add(queued_output)
                     active_horizon = queued_horizon
                     changing_to_short = bool(active_outputs) and horizon < active_horizon
                     frame_ready = (not camera.error and not vision.error
-                                   and after_plan + STREAM_RESERVE < end and fresh(latest, after_plan)
-                                   and latest["home_side"] == vision.home_side)
+                                   and after_plan + STREAM_RESERVE < end and fresh(scene, after_plan)
+                                   and scene["home_side"] == vision.home_side)
                     allowed = (frame_ready and any(command) and not changing_to_short
                                and policy.safe(estimate_motion(command), after_plan, horizon=horizon)
                                and all(policy.safe(estimate_motion(output), after_plan,
@@ -1491,7 +1520,7 @@ def run(args, calib, drive):
                             link.stop(dedupe=True)
                             queued_output = None
                             queued_horizon = MOTION_HORIZON_S
-                    elif vision.display_latest[0] is not scene:
+                    elif vision.display_latest is not snapshot:
                         motion_label = " | WAIT: new scene"
                     elif (short and scene["stamp"] == last_short_frame
                           and after_plan - scene["stamp"] > SHORT_REUSE_AGE_S):
@@ -1708,7 +1737,8 @@ def run(args, calib, drive):
                                    f"累计暂停 {paused_total:.1f} s（共 {pause_count} 次）")
                     else:
                         limit = (f"，{duration:.0f} 秒计时" if math.isfinite(duration) else "，不限时")
-                        message = f"{mode}开始，己方为{color}{limit}"
+                        stage_label = "直接逐群清扫" if start_stage == "clusters" else "从开局开始"
+                        message = f"{mode}开始，己方为{color}{limit}，{stage_label}"
                     set_state(TaskState.STARTING, "已获准出发，等新帧递出指令", scene)
                 else:
                     reason = "启动条件在按键后发生变化，等待稳定新画面及底盘就绪。" if ready else notice
@@ -1760,8 +1790,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-size", type=int, default=1280)
     parser.add_argument("--no-track", action="store_true",
                         help="关闭块级合并/确认/平滑，回到逐帧原始列表")
-    parser.add_argument("--detector", choices=("auto", "hsv", "onnx"), default="auto",
-                        help="红块来源：auto=有模型就用 onnx，否则 hsv")
+    parser.add_argument("--detector", choices=("auto", "onnx"), default="auto",
+                        help="优先使用 ONNX，出错时自动启用备选检测")
     parser.add_argument("--obstacles", dest="obstacles", action="store_true", default=None,
                         help="打开对方车体障碍检测（默认按 windows/detection_flags.json）")
     parser.add_argument("--no-obstacles", dest="obstacles", action="store_false",
@@ -1772,6 +1802,8 @@ def build_parser() -> argparse.ArgumentParser:
                         help="ONNX 推理后端；auto 有 CUDA 就用 GPU")
     parser.add_argument("--duration", type=float, default=0.,
                         help="比赛限时秒数；0 表示不限时（默认，按 Q / Esc 手动结束）")
+    parser.add_argument("--start-stage", choices=("opening", "clusters"), default="opening",
+                        help="opening 从开局开始，clusters 直接按当前画面逐群清扫")
     parser.add_argument("--record", type=Path, default=None,
                         help="把带路线叠加的画面按 0.4 s 一帧存成 jpg（默认关闭）；"
                              "传目录则在其下建 frames/，同时写 index.json 记录每帧的"

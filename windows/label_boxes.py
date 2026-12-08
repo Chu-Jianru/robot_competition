@@ -15,8 +15,7 @@
 - P：上一张。确认时自动保存。
 - S：保存；Q / Esc：保存并退出。
 
-采帧时已经用 HSV 检测器预填了框（记在该帧的 `auto` 字段），这里主要是**删掉误检、
-补上漏检、微调位置**，不用从零画。
+已有预标注时，可直接删误检、补漏检、微调框的位置。
 
 只框**看得见的红块**：被车身挡住、只剩一条边或看不清个数的，不猜。
 车轮、红色支架、反光不算红块；这类帧留空并按 V，就是负样本。
@@ -29,6 +28,7 @@ import json
 import sys
 import time
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 import cv2
 import numpy as np
@@ -37,7 +37,6 @@ from daily_tools import saved_text
 
 IMAGE_SUFFIXES = (".jpg", ".jpeg", ".png", ".bmp")
 MIN_SIDE = 6
-HERE = Path(__file__).resolve().parent
 
 
 def load_store(path: Path) -> dict:
@@ -53,10 +52,20 @@ def load_store(path: Path) -> dict:
 
 def save_store(path: Path, store: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(path.name + ".tmp")
-    temporary.write_text(json.dumps(store, ensure_ascii=False, indent=1) + "\n",
-                         encoding="utf-8")
-    temporary.replace(path)
+    with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
+                            prefix=path.name + ".", suffix=".tmp", delete=False) as file:
+        temporary = Path(file.name)
+        json.dump(store, file, ensure_ascii=False, indent=1)
+        file.write("\n")
+    for attempt in range(5):
+        try:
+            temporary.replace(path)
+            return
+        except PermissionError as error:
+            # A Windows reader can briefly deny replacement of the label file.
+            if attempt == 4:
+                raise PermissionError(f"{error}；待保存副本：{temporary}") from error
+            time.sleep(.035 * (attempt + 1))
 
 
 def entry_of(store: dict, name: str) -> dict:
@@ -139,9 +148,9 @@ def render(image, boxes, dragging, status: str, scale: float):
     return canvas
 
 
-def prefill_entries(store: dict, files, config) -> int:
-    """Pre-fill empty, un-reviewed frames with HSV boxes (existing photos too)."""
-    from red_blocks import prelabel_boxes
+def prefill_entries(store: dict, files, detector) -> int:
+    """Pre-fill empty, unreviewed frames with ONNX boxes."""
+    from onnx_blocks import prelabel_boxes
     filled = 0
     for path in files:
         entry = store["images"].setdefault(path.name, {"boxes": [], "reviewed": False})
@@ -150,8 +159,9 @@ def prefill_entries(store: dict, files, config) -> int:
         image = read_image(path)
         if image is None:
             continue
-        entry["boxes"] = prelabel_boxes(image, config)
+        entry["boxes"] = prelabel_boxes(image, detector)
         entry["auto"] = True
+        entry["annotation_source"] = "onnx"
         entry["width"], entry["height"] = int(image.shape[1]), int(image.shape[0])
         filled += 1
     return filled
@@ -166,7 +176,7 @@ def main() -> int:
     parser.add_argument("--zoom", type=float, default=1.0,
                         help="在铺满屏幕的基础上再放大/缩小（0.5–2）")
     parser.add_argument("--prefill", action="store_true",
-                        help="先用 HSV 检测预填空帧的框（已采的帧也能补）")
+                        help="先用 ONNX 模型预填还没有框的待复核照片")
     args = parser.parse_args()
 
     folder = args.folder
@@ -179,12 +189,19 @@ def main() -> int:
     store = load_store(labels_path)
 
     if args.prefill:
-        from red_blocks import load_red_config
-        profile = HERE / "red_block_profile.json"
-        config = load_red_config(profile) if profile.exists() else None
-        filled = prefill_entries(store, files, config)
-        save_store(labels_path, store)
-        print(f"预填 {filled} 张（黑框来自 HSV 检测，需要你删误检、补漏检）")
+        pending = [path for path in files
+                   if not (entry := store["images"].get(path.name, {})).get("reviewed")
+                   and not entry.get("boxes")]
+        if pending:
+            from onnx_blocks import build_detector
+            try:
+                detector, _ = build_detector("onnx")
+                filled = prefill_entries(store, pending, detector)
+            except Exception as error:
+                print(f"ONNX 预填中断，可继续手动标注 · {error}", flush=True)
+            else:
+                save_store(labels_path, store)
+                print(f"ONNX 预填 {filled} 张，请复核。")
 
     index = 0 if args.start is None else max(0, min(args.start, len(files) - 1))
     if args.start is None:
@@ -229,12 +246,17 @@ def main() -> int:
 
     cv2.setMouseCallback(window, on_mouse)
 
-    def persist(force: bool = False) -> None:
+    def persist() -> None:
         nonlocal dirty
-        if dirty or force:
+        if dirty:
             save_store(labels_path, store)
             dirty = False
 
+    confirm_keys = (ord("n"), ord("N"), 32, 13, ord("v"), ord("V"))
+    exit_keys = (27, ord("q"), ord("Q"))
+    save_keys = (ord("s"), ord("S"))
+    previous_keys = (ord("p"), ord("P"))
+    persist_error = None
     while True:
         path = files[index]
         image = read_image(path)
@@ -251,32 +273,42 @@ def main() -> int:
 
         status = (f"{index + 1}/{len(files)}  {path.name}  boxes={len(entry['boxes'])}"
                   f"  {round(scale * 100)}%  {'[reviewed]' if entry['reviewed'] else ''}")
+        if persist_error:
+            status += "  SAVE FAILED - press S to retry"
         canvas = render(image, entry["boxes"], dragging, status, scale)
         cv2.imshow(window, canvas)
 
         key = cv2.waitKey(20) & 0xFF
-        if key in (27, ord("q"), ord("Q")):
-            persist(force=True)
-            break
-        if cv2.getWindowProperty(window, cv2.WND_PROP_VISIBLE) < 1:
-            persist(force=True)
-            break
-        if key in (ord("n"), 32, 13, 83, ord("v"), ord("V")):
-            # One key does "confirm and advance": N, space, V and Enter are the
-            # same action. A frame with no boxes becomes a negative sample.
-            entry["reviewed"] = True
-            dirty = True
-            persist(force=True)
-            index = (index + 1) % len(files)
-        elif key in (ord("u"), ord("U")):
+        closed = cv2.getWindowProperty(window, cv2.WND_PROP_VISIBLE) < 1
+        if closed or key in confirm_keys + exit_keys + save_keys + previous_keys:
+            confirming = not closed and key in confirm_keys
+            if confirming:
+                entry["reviewed"] = True
+                dirty = True
+            try:
+                persist()
+            except OSError as error:
+                if str(error) != persist_error:
+                    print(f"标注暂未保存 · {error}", file=sys.stderr, flush=True)
+                persist_error = str(error)
+                if closed:
+                    return 1
+                continue
+            persist_error = None
+            if closed or key in exit_keys:
+                break
+            if confirming:
+                dragging = None
+                index = (index + 1) % len(files)
+            elif key in previous_keys:
+                dragging = None
+                index = (index - 1) % len(files)
+            else:
+                print(saved_text("已保存"))
+            continue
+        if key in (ord("u"), ord("U")):
             entry["reviewed"] = False
             dirty = True
-        elif key in (ord("p"), 81):
-            persist()
-            index = (index - 1) % len(files)
-        elif key in (ord("s"), ord("S")):
-            persist(force=True)
-            print(saved_text("已保存"))
         elif key in (ord("z"), ord("Z")):
             if entry["boxes"]:
                 entry["boxes"].pop()

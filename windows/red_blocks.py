@@ -179,24 +179,6 @@ def equivalent_side_mm(block, mm_per_px):
     return float(block["area_px"] ** 0.5) * float(mm_per_px)
 
 
-def prelabel_boxes(bgr, config=None, min_side: int = 6):
-    """把当前帧的颜色候选转成标注用的 [x, y, w, h] 列表（预填，不是真值）。
-
-    给训练集标注当起点：人只需要删误检、补漏检，不用从零画。
-    """
-    if bgr is None or bgr.size == 0:
-        return []
-    height, width = bgr.shape[:2]
-    boxes = []
-    for candidate in detect_red_blocks(bgr, config):
-        x, y, w, h = (int(value) for value in candidate["bbox_px"])
-        x, y = max(0, x), max(0, y)
-        w, h = min(w, width - x), min(h, height - y)
-        if w >= min_side and h >= min_side:
-            boxes.append([x, y, w, h])
-    return boxes
-
-
 def filter_by_size_mm(blocks, mm_per_px, min_side_mm=12.0, max_side_mm=32.0):
     """用毫米尺度剔除明显不是 2 cm 物块的候选。
 

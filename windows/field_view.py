@@ -40,6 +40,7 @@ class FieldCalibration:
     field_mm: float = FIELD_MM
     source_size: tuple[int, int] | None = None   # 标定所用原图 (w, h)
     margin_mm: float = DEFAULT_MARGIN_MM         # 场地之外额外保留的边距
+    seam_px: float | None = None                # 校正场地视图中的实测蓝黄分界线
 
     @classmethod
     def from_clicks(cls, image, clicks, *, size=DEFAULT_SIZE, field_mm=FIELD_MM):
@@ -63,7 +64,12 @@ class FieldCalibration:
         if len(matching_turns) != 1:
             raise ValueError("无法确认蓝黄分界线。请核对四个地面内角，或重拍清晰的全场原图。")
         ordered = np.roll(corners, -matching_turns[0], axis=0)
-        return cls(ordered, size=size, field_mm=field_mm, source_size=(width, height))
+        calib = cls(ordered, size=size, field_mm=field_mm, source_size=(width, height))
+        hsv = cv2.cvtColor(calib.warp(image), cv2.COLOR_BGR2HSV)
+        calib.seam_px = find_seam(cv2.inRange(hsv, *HSV["blue"]), cv2.inRange(hsv, *HSV["yellow"]))
+        if calib.seam_px is None:
+            raise ValueError("校正后的蓝黄分界线无法确认。请重拍清晰的全场原图。")
+        return calib
 
     @property
     def mm_per_px(self) -> float:
@@ -142,16 +148,22 @@ class FieldCalibration:
             "field_mm": self.field_mm,
             "source_size": list(self.source_size) if self.source_size else None,
             "margin_mm": self.margin_mm,
+            "seam_px": self.seam_px,
         }
 
     @classmethod
     def from_dict(cls, data: dict) -> "FieldCalibration":
+        size = int(data.get("size", DEFAULT_SIZE))
+        seam = float(data["seam_px"]) if data.get("seam_px") is not None else None
+        if seam is not None and not 0 < seam < size:
+            raise ValueError("标定文件中的蓝黄分界线超出场地，请重新标定。")
         return cls(
             corners=np.array(data["corners"], np.float32),
-            size=int(data.get("size", DEFAULT_SIZE)),
+            size=size,
             field_mm=float(data.get("field_mm", FIELD_MM)),
             source_size=tuple(data["source_size"]) if data.get("source_size") else None,
             margin_mm=float(data.get("margin_mm", DEFAULT_MARGIN_MM)),
+            seam_px=seam,
         )
 
     def save(self, path: Path) -> None:
@@ -178,7 +190,9 @@ def draw_overlay(view: np.ndarray, calib: FieldCalibration) -> np.ndarray:
     for i in range(1, 6):
         cv2.line(out, (i * step, 0), (i * step, size), (0, 200, 0), 1)
         cv2.line(out, (0, i * step), (size, i * step), (0, 200, 0), 1)
-    cv2.line(out, (0, size // 2), (size, size // 2), (0, 0, 255), 2)
+    if calib.seam_px is not None:
+        row = round(calib.seam_px)
+        cv2.line(out, (0, row), (size - 1, row), (255, 255, 0), 2)
     cv2.line(out, (size // 2, 0), (size // 2, size), (255, 0, 0), 2)
     cv2.putText(out, "N", (size // 2 + 8, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 0, 255), 2)
     cv2.putText(out, f"{calib.mm_per_px:.3f} mm/px", (8, size - 12),

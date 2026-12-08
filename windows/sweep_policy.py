@@ -22,7 +22,8 @@ FENCE_INNER = .594
 BODY_FRONT = max(forward for forward, _ in OUTLINE)
 BODY_REAR = min(forward for forward, _ in OUTLINE)
 PUSH_WALL_MARGIN = .036
-OPENING_WALL_MARGIN = .12
+# Leave only rounding clearance beyond the half-size planning footprint.
+OPENING_PUSH_FINISH = FENCE_INNER - WALL_PLAN_SCALE * BODY_FRONT - .001
 OPENING_SIDE_X = .46
 OPENING_CLEAR_Y = .20
 OPENING_HEADING_TOLERANCE = .20
@@ -393,14 +394,15 @@ class OccludedBlock:
 
 
 class SweepPolicy(CompetitionPolicy):
-    def __init__(self, duration=90.):
+    def __init__(self, duration=90., *, start_stage='opening'):
         super().__init__(duration)
-        self.stage = 'opening'
+        self.stage = start_stage
         self.complete = False
         self.stage_failures = 0    # 本阶段连续失败次数
         self.route = None
         self.leg_index = 0
         self.wall = 0
+        self.opening_wall_followup = None
         self.focus = ()
         self.last_key = None       # 上一版选中的路线键：重规划时优先沿用同一条，少跳变
         self.seam_bias = 0.
@@ -570,9 +572,18 @@ class SweepPolicy(CompetitionPolicy):
 
     def route_targets(self):
         if self.stage == 'opening':
+            if self.opening_wall_followup is not None:
+                side, lane = self.opening_wall_followup
+                return [block for block in self.observed_blocks
+                        if self.at_opening_edge(block, side, lane)]
             return [block for block in self.blocks if not block.own and block.y >= .025]
         return [block for block in self.pending()
                 if all(math.dist((block.x, block.y), point) > .045 for point in self.deferred_blocks)]
+
+    @staticmethod
+    def at_opening_edge(block, side, lane):
+        return (not block.own and block.y >= .025 and side * block.x >= EDGE_BLOCK_X
+                and abs(block.y - lane) <= BRUSH_HALF + block.hy)
 
     def focus_matches(self, group):
         """这一团是不是当前锁定的目标。
@@ -1170,8 +1181,8 @@ class SweepPolicy(CompetitionPolicy):
             lane_x = world(0., lane, yaw)[0]
             finish = self.opponent_wall_ground + self.opponent_wall_slope * lane_x - self.seam_bias - PUSH_TAG_MARGIN
             if yaw != NORTH:
-                margin = OPENING_WALL_MARGIN if self.stage == 'opening' else PUSH_WALL_MARGIN
-                finish = FENCE_INNER - WALL_PLAN_SCALE * BODY_FRONT - margin
+                finish = (OPENING_PUSH_FINISH if self.stage == 'opening'
+                          else FENCE_INNER - WALL_PLAN_SCALE * BODY_FRONT - PUSH_WALL_MARGIN)
             covered = [(b, forward - hf, left - lane, hl, overlap)
                        for b, forward, left, hf, hl in projected
                        if forward <= finish + .075 and (overlap :=
@@ -1205,7 +1216,7 @@ class SweepPolicy(CompetitionPolicy):
             if forward_of_car > start:
                 # 车已经够靠前：只补够用的助跑，且**绝不越过物块后沿**。
                 start = max(start, min(forward_of_car - .02, rear - BRUSH_REACH))
-            if self.stage == 'opening':
+            if self.stage == 'opening' and self.opening_wall_followup is None:
                 start = min(start, -OPENING_SIDE_X)
             entry, exit_point = world(start, lane, yaw), world(finish, lane, yaw)
             exit_clearance = self.wall_distances((*exit_point, yaw), WALL_PLAN_SCALE)
@@ -1256,6 +1267,8 @@ class SweepPolicy(CompetitionPolicy):
 
     def opening_forward(self, now, obstacles):
         """Prefer the current intake lane when it has a centered block ahead."""
+        if self.opening_wall_followup is not None:
+            return None
         start = self.pose[:2]
         heading = self.pose[2]
 
@@ -1270,9 +1283,9 @@ class SweepPolicy(CompetitionPolicy):
         def horizontal(point, yaw, intake=(), from_yaw=heading):
             wall = 1 if yaw == 0. else -1
             forward, lane = local(*point, yaw)
-            finish = FENCE_INNER - WALL_PLAN_SCALE * BODY_FRONT - OPENING_WALL_MARGIN
+            finish = OPENING_PUSH_FINISH
             key = ('opening_forward', wall, round(point[1] / .06))
-            if (point[1] < .025 or finish - forward < .075
+            if (point[1] < .025 or finish - forward < .011
                     or now - self.failures.get(key, -math.inf) < self.lane_memory(key)):
                 return None
             covered = tuple(centered(point, yaw, finish - forward + BRUSH_REACH))
@@ -1412,6 +1425,9 @@ class SweepPolicy(CompetitionPolicy):
         for group in focus_groups:
             if self.stage == 'opening':
                 headings = ((0., 1), (math.pi, -1))
+                if self.opening_wall_followup is not None:
+                    side, _ = self.opening_wall_followup
+                    headings = ((0. if side > 0 else math.pi, side),)
             elif self.stage == 'wall':
                 headings = ((NORTH, self.wall),) if self.wall else ((NORTH, -1), (NORTH, 1))
             elif lateral:
@@ -1470,7 +1486,7 @@ class SweepPolicy(CompetitionPolicy):
 
         threading.Thread(target=search, daemon=True).start()
 
-    def finish(self, now, reason, *, failed=False, blame_lane=True):
+    def finish(self, now, reason, *, failed=False, blame_lane=True, advance=True):
         """结束当前路线，在下一张新画面上决定是否继续。"""
         if self.route is not None:
             if failed or self.route.legs[0].mode == 'reposition':
@@ -1510,7 +1526,7 @@ class SweepPolicy(CompetitionPolicy):
         leaving = self.stage
         advanced = False
         if not failed:
-            advanced = self._advance_stage(now)
+            advanced = advance and self._advance_stage(now)
         elif self.stage_failures >= STAGE_FAILURE_LIMIT:
             # 失败到上限只允许「跳过本阶段」；`done` 不是可跳过的阶段，
             # 否则连推不动三次就把没清完的 clusters 当成清完，停到 90 秒结束。
@@ -1550,6 +1566,7 @@ class SweepPolicy(CompetitionPolicy):
         if index >= len(STAGES):
             return False          # 已在终态，没有下一阶段
         self.stage = STAGES[index]
+        self.opening_wall_followup = None
         return True
 
     def watch_own_blocks(self, now):
@@ -1688,6 +1705,17 @@ class SweepPolicy(CompetitionPolicy):
             if self.stage != 'opening':
                 self.deferred_blocks += tuple((block.x, block.y) for block in self.route_misses if block.own)
             reason = f'归拢完成，暂留 {missed} 块漏块，继续下一趟'
+        if self.stage == 'opening' and self.opening_wall_followup is None and self.route.wall:
+            push = next((leg for leg in self.route.legs if leg.mode == 'push'), None)
+            if push is not None:
+                side, lane = -self.route.wall, push.point[1]
+                # A block behind the entry cannot be collected in the first push direction.
+                if any(self.at_opening_edge(block, side, lane)
+                       and all(math.dist((block.x, block.y), target) > .035 for target in self.route.targets)
+                       for block in self.observed_blocks):
+                    self.opening_wall_followup = (side, lane)
+                    self.finish(now, '开局起点一侧仍有墙边红块，补推一次', advance=False)
+                    return
         self.finish(now, reason)
 
     def next_push_index(self):
@@ -1882,7 +1910,9 @@ class SweepPolicy(CompetitionPolicy):
         reach = front + .075
         contact = None
         for low, high in sorted(intervals):
-            if low > reach + .021:
+            # During opening, a loose block ahead does not prove the brush is in contact.
+            gap_limit = .005 if contact is None and self.stage == 'opening' else .021
+            if low > reach + gap_limit:
                 break
             reach = max(reach, high)
             contact = high if contact is None else max(contact, high)
@@ -1956,8 +1986,10 @@ class SweepPolicy(CompetitionPolicy):
             self.blocked_since = None
             return duty
         leg = self.route.legs[self.leg_index] if self.route is not None else None
-        if (leg is not None and (leg.edge or (leg.mode == 'push' and leg.yaw == NORTH and velocity[0] > 0.
-                                             and self.wall_distances(self.pose, scale=0.)[2] < .09))
+        if (leg is not None and (leg.edge or (leg.mode == 'push' and velocity[0] > 0.
+                                             and (leg.yaw == NORTH or self.stage == 'opening')
+                                             and self.wall_distances(self.pose, scale=0.)[
+                                                 2 if leg.yaw == NORTH else int(math.cos(leg.yaw) < 0.)] < .09))
                 and self.safe(velocity, now, horizon=WALL_HORIZON_S)):
             self.short_motion = self.wall_pulse = True
             self.blocked_since = None
@@ -2008,8 +2040,11 @@ class SweepPolicy(CompetitionPolicy):
             elif now >= self.retry_at and self.scene_time > self.after_scene:
                 if self.complete:
                     self.phase = 'done'
-                elif self.route_targets() or (self.stage == 'opening' and self.carrying):
+                elif self.route_targets() or (self.stage == 'opening' and self.carrying
+                                               and self.opening_wall_followup is None):
                     self.start_search(now)
+                elif self.stage == 'opening' and self.opening_wall_followup is not None:
+                    self.finish(now, '起点一侧已无墙边红块，进入沿墙纵推')
                 elif self.stage == 'opening' and self.pending():
                     self.finish(now, '对方半区未见可横推目标，进入己方纵推清扫')
                 elif self.stage == 'clusters' and not self.pending():
@@ -2133,7 +2168,7 @@ class SweepPolicy(CompetitionPolicy):
                     and self.route.legs[self.leg_index + 1].mode == 'retreat'
                     and leg.yaw != NORTH
                     and not self.safe(estimate_motion((MIN_WHEEL_PWM, 0, 0)), now,
-                                      horizon=SHORT_HORIZON_S)):
+                                      horizon=WALL_HORIZON_S if self.stage == 'opening' else SHORT_HORIZON_S)):
                 # 已接近围栏，最低前进占空比也没有足够净空。从实测位置开始卸货。
                 complete = True
             if not complete:

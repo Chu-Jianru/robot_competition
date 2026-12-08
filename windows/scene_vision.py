@@ -54,9 +54,11 @@ def locate_red_blocks(image, detections, field):
 
 
 def inspect_image(image, field_lock=None, *, red_enabled=True, field_enabled=False,
-                  red_config=None):
+                  detector=None):
     """Red detection runs first, regardless of field availability or its switch."""
-    detections = detect_red_blocks(image, red_config) if red_enabled else []
+    detections = detector.detect(image) if red_enabled and detector is not None else None
+    if detections is None:
+        detections = detect_red_blocks(image) if red_enabled else []
     result = {
         "red_enabled": red_enabled, "field_enabled": field_enabled,
         "red_detections": detections,

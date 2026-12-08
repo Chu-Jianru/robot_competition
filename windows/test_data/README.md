@@ -14,12 +14,13 @@
 ## 使用
 
 - 离线检测：`python windows/detect_field_batch.py --input windows/test_data/field_photos_20261103 --output log/<本次目录>`。
-- 标注与补标：`windows/标注场地照片.cmd`、`windows/标注无车场地照片.cmd`、`windows/红块框选标注.cmd`。
-- 首次克隆后，在仓库根目录导出 YOLO 训练集：`python windows/export_yolo.py windows/test_data/red_train_20261110 --val-every 5`。导出完成后即可本机训练或双击 `windows/打包训练集.cmd`。
+- 中心点标注可用 `tools/日常工具.cmd --action label --batch with_robot` 或 `--batch no_robot`。训练框选用 `training/红块框选标注.cmd`。
+- [训练红块模型.cmd](../../training/训练红块模型.cmd) 每次启动都会自动同步并导出已确认标注。只做导出时，运行 `python windows/export_yolo.py windows/test_data/red_train_20261110 --val-every 5 --sync`，随后可双击 [打包训练集.cmd](../../training/打包训练集.cmd)。
+- [复核ONNX预标注.cmd](../../training/复核ONNX预标注.cmd) 编辑本次模型预标注 `frames/labels.onnx-review.json`。日常训练仍读取 `frames/labels.json`。
 - 训练与推理见 [training/README.md](../../training/README.md)、[windows/models/README.md](../models/README.md)。
 
 ## 约束
 
 - `field_photos_20261103/` 的 255 个点为可见红块中心，不是每张固定 20 块的完整计数；`field_no_robot_20261103/` 的 140 个点同样只覆盖可见块。
 - 带车批次参与过调参，相关离线分数仅作为开发回归，不作为独立测试或实机验收依据。
-- `red_train_20261110/frames/` 中的原图和标注随仓库上传。导出的 `red_train_20261110/yolo/` 由 Git 忽略，`data.yaml` 的 `path` 使用本机绝对路径。标注更新或工作区搬迁后，训练前请重新导出。
+- `red_train_20261110/frames/` 中的训练原图和正式标注随仓库保存。导出的 `red_train_20261110/yolo/` 由 Git 忽略，`data.yaml` 使用本机绝对路径，搬迁工作区后可用训练入口重新导出。

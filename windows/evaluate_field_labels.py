@@ -35,6 +35,8 @@ def match_points(contours, points, tolerance=4.):
 
 
 def main():
+    from onnx_blocks import build_detector
+    detector, _ = build_detector("onnx")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--input', type=Path, default=DATA)
     parser.add_argument('--output', type=Path, default=OUT/'manual_review')
@@ -46,7 +48,7 @@ def main():
     rows, thumbnails = [], []
     for name, label in sorted(labels.items()):
         image = read_image(args.input/name)
-        field, tags, proposals, view = analyze(image, label)
+        field, tags, proposals, view = analyze(image, label, block_detector=detector)
         points = label['blocks']
         strict = field['red_detections']
         matched, _ = match_points([d['contour_px'] for d in strict], points)

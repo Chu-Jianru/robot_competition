@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 from collections import deque
+from contextlib import suppress
 from pathlib import Path
 import re
 import secrets
@@ -14,7 +15,7 @@ import time
 
 from daily_tools import saved_text
 from scene_vision import inspect_image
-from red_blocks import calibrate_red_config, load_red_config, save_red_config
+
 
 
 class LatestFrame:
@@ -156,7 +157,7 @@ class UsbCamera:
                 if state == "offline":
                     raise RuntimeError(
                         "手机处于 offline：先 adb kill-server，再拔插；仍不行就重启手机。")
-                raise RuntimeError(f"未找到指定手机 {self.serial}。检查数据线，或用菜单 8 检查 USB")
+                raise RuntimeError(f"未找到指定手机 {self.serial}。请检查数据线和 USB 调试")
         else:
             if len(usb_devices) > 1:
                 raise RuntimeError(f"检测到 {len(usb_devices)} 台已授权 USB 手机。只保留俯视手机或用 --serial 指定")
@@ -167,7 +168,7 @@ class UsbCamera:
                     raise RuntimeError("手机未授权，请解锁并允许 USB 调试")
                 if "offline" in usb_states:
                     raise RuntimeError("手机离线，请检查 USB 数据线")
-                raise RuntimeError("未发现 USB 手机。检查数据线和 USB 调试，或用菜单 8 检查 USB")
+                raise RuntimeError("未发现 USB 手机。请检查数据线和 USB 调试")
             self.serial = usb_devices[0]
         api = int(self.run_adb("shell", "getprop", "ro.build.version.sdk"))
         if self.stop.is_set():
@@ -274,26 +275,35 @@ class UsbCamera:
 
     def _close(self):
         self.stop.set()
+        try:
+            self._close_stream()
+        finally:
+            self._remove_adb_resources()
+
+    def _close_stream(self):
         if self.sock:
-            try:
+            with suppress(OSError):
                 self.sock.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass
-            self.sock.close()
-        if self.reader:
+            with suppress(OSError):
+                self.sock.close()
+        if self.reader is not None and self.reader.ident is not None:
             self.reader.join(timeout=2)
-        if self.process:
-            try:
-                self.process.wait(timeout=3)
-            except subprocess.TimeoutExpired:
-                self.process.terminate()
+        try:
+            if self.process:
                 try:
-                    self.process.wait(timeout=2)
+                    self.process.wait(timeout=3)
                 except subprocess.TimeoutExpired:
-                    self.process.kill()
-                    self.process.wait(timeout=2)
-        if self.log_reader:
-            self.log_reader.join(timeout=1)
+                    self.process.terminate()
+                    try:
+                        self.process.wait(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        self.process.kill()
+                        self.process.wait(timeout=2)
+        finally:
+            if self.log_reader is not None and self.log_reader.ident is not None:
+                self.log_reader.join(timeout=1)
+
+    def _remove_adb_resources(self):
         # Remove only this session's forward and uploaded file. Cleanup does not
         # need pipes, which require extra subprocess reader threads on Windows.
         cleanup = []
@@ -338,10 +348,12 @@ class RetryingCamera:
     def _run(self):
         attempt = 0
         received_frames = False
+        last_cleanup_error = None
         while not self._stop.is_set():
-            camera = self._camera = self._factory(attempt)
-            camera.latest = self.latest
+            camera = None
             try:
+                camera = self._camera = self._factory(attempt)
+                camera.latest = self.latest
                 if self._stop.is_set():
                     break
                 camera.start()
@@ -358,16 +370,25 @@ class RetryingCamera:
                             raise RuntimeError(f"手机画面连续 {self._stall_s:g} 秒未更新")
                         if not received_frames or self.error is not None:
                             label = "手机画面已恢复，自动重连成功。" if self.error else "已收到手机首帧。"
-                            print(label, flush=True)
                             received_frames = True
                             self.error = None
+                            last_cleanup_error = None
+                            print(label, flush=True)
             except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
                 if not self._stop.is_set() and str(error) != self.error:
                     self.error = str(error)
                     print(f"手机取流异常 · {error}。正在自动重连。", flush=True)
             finally:
                 try:
-                    camera.close()
+                    if camera is not None:
+                        camera.close()
+                except Exception as error:
+                    # A failed teardown must not end the reconnect loop.
+                    detail = f"{type(error).__name__}: {error}"
+                    self.error = self.error or detail
+                    if detail != last_cleanup_error:
+                        print(f"手机取流清理异常 · {detail}", flush=True)
+                        last_cleanup_error = detail
                 finally:
                     self.latest.clear()
                     self._camera = None
@@ -455,26 +476,22 @@ def main():
     parser.add_argument("--rotate", type=int, choices=(0, 90, 180, 270), default=90)
     parser.add_argument("--field", action="store_true", help="Enable experimental HSV field detection")
     parser.add_argument("--no-blocks", action="store_true", help="Start with independent red detection disabled")
-    parser.add_argument("--red-profile", type=Path,
-                        default=Path(__file__).resolve().with_name("red_block_profile.json"),
-                        help="Red-block color profile; K selects a true block top face to recalibrate")
     args = parser.parse_args()
     import cv2
     import av  # Fail before changing phone state if dependencies are missing.
     cv2.setNumThreads(1)
     camera = UsbCamera(args.scrcpy_dir, args.serial)
-    red_config = load_red_config(args.red_profile)
+    from onnx_blocks import build_live_detector
+    detector, _ = build_live_detector()
     rotation, field_enabled, red_enabled = args.rotate, args.field, not args.no_blocks
     field_lock = None
     output = Path(__file__).resolve().parent / "captures"
-    window = "USB Camera | B red | F field | K calibrate red | S save | Q quit"
+    window = "USB Camera | B red | F field | S save | Q quit"
     print("Close the existing scrcpy window and other camera apps first.")
     print("Controls: B toggle red detection, F toggle field/robot, S save raw + annotated,")
     print("          Q quit, R rotate, C reset field lock. Red detection starts ON unless --no-blocks.")
-    print(f"Red color profile: {args.red_profile} (exists={args.red_profile.exists()})")
-    print("K calibrates: select INSIDE a true red block TOP FACE; avoid background and dark sides.")
     print(f"Snapshots: {output}")
-    print("Red detection is independent of field detection. Green block? boxes pass color + shape filters.")
+    print("Red detection is independent of field detection. Candidate boxes come from the active detector.")
     print("Preview/processing: 640x480, at most 10 Hz. No robot commands are sent.")
     print("PC age is time since decoding, NOT phone-to-PC latency.")
     try:
@@ -501,7 +518,7 @@ def main():
                 from field_vision import FieldLock
                 field_lock = FieldLock()
             result = inspect_image(image, field_lock, red_enabled=red_enabled,
-                                   field_enabled=field_enabled, red_config=red_config)
+                                   field_enabled=field_enabled, detector=detector)
             if result["field_rejected"]:
                 field_lock = None
             image = annotate_detections(image, result)
@@ -522,22 +539,6 @@ def main():
                 field_lock = None
             elif key in (ord("b"), ord("B")):
                 red_enabled = not red_enabled
-            elif key in (ord("k"), ord("K")):
-                calibration_window = "Select INSIDE red block TOP FACE | Enter confirm | Esc cancel"
-                try:
-                    x, y, width, height = map(int, cv2.selectROI(
-                        calibration_window, original, showCrosshair=True, fromCenter=False))
-                finally:
-                    cv2.destroyWindow(calibration_window)
-                if width and height:
-                    try:
-                        calibrated = calibrate_red_config(original, roi=(x, y, width, height))
-                    except ValueError as exc:
-                        print(f"Calibration unchanged: {exc}")
-                    else:
-                        save_red_config(args.red_profile, calibrated)
-                        red_config = calibrated
-                        print(saved_text(f"Saved red-block color calibration: {args.red_profile}"))
             elif key in (ord("s"), ord("S")):
                 for file in save_snapshot(output, original, image):
                     print(saved_text(f"Saved: {file}"))

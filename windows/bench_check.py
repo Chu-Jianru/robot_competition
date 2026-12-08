@@ -24,11 +24,11 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from daily_tools import saved_text                                            # noqa: E402
-from red_blocks import detect_red_blocks, filter_by_size_mm, load_red_config   # noqa: E402
+from onnx_blocks import DEFAULT_MODEL, build_detector                         # noqa: E402
+from red_blocks import filter_by_size_mm                                      # noqa: E402
 from tag_detector import TAG_ID, detect_markers, draw_tag_heading  # noqa: E402
 
 IMAGE_SUFFIXES = (".png", ".jpg", ".jpeg", ".bmp")
-DEFAULT_PROFILE = Path(__file__).resolve().with_name("red_block_profile.json")
 
 
 def find_tag(image: np.ndarray, tag_id: int | None = TAG_ID):
@@ -78,7 +78,7 @@ def main() -> None:
     parser.add_argument("--scale", type=float, help="没有 tag 时直接给 mm/px")
     parser.add_argument("--min-mm", type=float, default=12.0, help="等效边长下限，低于即判为碎块")
     parser.add_argument("--max-mm", type=float, default=32.0, help="等效边长上限，高于即判为粘连")
-    parser.add_argument("--profile", type=Path, default=DEFAULT_PROFILE)
+    parser.add_argument("--onnx-model", type=Path, default=DEFAULT_MODEL)
     parser.add_argument("--save-dir", type=Path, help="标注图输出目录，默认与输入同目录")
     args = parser.parse_args()
 
@@ -88,8 +88,7 @@ def main() -> None:
     if not files:
         raise SystemExit("没有找到图片")
 
-    config = load_red_config(args.profile) if args.profile.exists() else None
-    print(f"红块配置：{args.profile} (exists={args.profile.exists()})")
+    detector, _ = build_detector("onnx", args.onnx_model)
 
     for path in files:
         encoded = np.fromfile(str(path), dtype=np.uint8)
@@ -114,7 +113,7 @@ def main() -> None:
             tag_center = None
             source = "无 tag 且未给 --scale"
 
-        blocks = detect_red_blocks(image, config)
+        blocks = detector.detect(image)
         kept, rejected = ([], [])
         if scale:
             kept, rejected = filter_by_size_mm(blocks, scale, args.min_mm, args.max_mm)

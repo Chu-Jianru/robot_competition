@@ -312,8 +312,8 @@ def main() -> int:
     parser.add_argument("--track", action="store_true",
                         help="同时记录合并/确认/平滑后的块数，用于和逐帧原始值对比")
     parser.add_argument("--show", action="store_true", help="显示预览窗口（会计入耗时）")
-    parser.add_argument("--detector", choices=("auto", "hsv", "onnx"), default="auto",
-                        help="红块来源，与 run_task 同一规则：auto=有模型就用 onnx")
+    parser.add_argument("--detector", choices=("auto", "onnx"), default="auto",
+                        help="优先使用 ONNX，出错时自动启用备选检测")
     parser.add_argument("--onnx-model", type=Path, default=HERE / "models" / "red_block.onnx")
     parser.add_argument("--onnx-device", choices=("auto", "gpu", "cpu"), default="auto")
     parser.add_argument("--out", type=Path, help="默认 windows/captures_hi/diag_<时间>")

@@ -114,8 +114,8 @@ def main() -> int:
     parser.add_argument("--min-mm", type=float, default=12.0, help="红块等效边长下限")
     parser.add_argument("--max-mm", type=float, default=32.0, help="红块等效边长上限")
     parser.add_argument("--detect-hz", type=float, default=12.0, help="识别频率，预览不降频")
-    parser.add_argument("--detector", choices=("auto", "hsv", "onnx"), default="auto",
-                        help="台架模式的红块来源，与 run_task 同一规则：auto=有模型就用 onnx")
+    parser.add_argument("--detector", choices=("auto", "onnx"), default="auto",
+                        help="台架模式的优先使用 ONNX，出错时自动启用备选检测")
     parser.add_argument("--onnx-model", type=Path,
                         default=Path(__file__).resolve().with_name("models") / "red_block.onnx")
     parser.add_argument("--onnx-device", choices=("auto", "gpu", "cpu"), default="auto")

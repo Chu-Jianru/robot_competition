@@ -58,7 +58,7 @@ Windows 日常入口为 [`tools/日常工具.cmd`](tools/日常工具.cmd)，默
 
 按红块周围的地面颜色判断归属，己方颜色多于另一种才算己方。不得将场地四边形的几何中心作为中线。
 
-红块检测以 HSV 为基线，并保留回退。2026-11-10 已训练 `windows/models/red_block.onnx`；`run_task` 的 `--detector auto` 在模型存在时优先使用 ONNX，缺失时回退 HSV。是否将 ONNX 作为比赛默认，需依据 `windows/evaluate_detector.py` 的对比结果，不能仅凭训练集 mAP 判定。
+Windows 实机红块检测默认使用 YOLO 导出的 `windows/models/red_block.onnx`。`--detector auto` 在模型缺失、加载失败或推理报错时自动回退 HSV。模型训练和验证见 `training/README.md`。
 
 车顶 tag：`DICT_4X4_50`、50 mm、ID 7。唯一默认值为 `windows/tag_detector.TAG_ID`，台架、位姿、任务、诊断入口和图纸均从该值读取；修改 ID 后需重新生成图纸。车上不得同时贴两枚同 ID。
 

@@ -6,14 +6,14 @@
 
 车体坐标 x 向前、y 向左、z 逆时针。百分比混控为 FL=x-y-z、FR=x+y+z、RL=x+y-z、RR=x-y+z；超出幅度时四轮同比缩放，再映射到 A/B/C/D，底层 `motor_profile.h` 转换电气极性。
 
-编码器原始计数按通道排列，反馈方向由标定符号修正。轮速单位为 counts/s，已含四倍频。车体物理速度到四轮计数的换算由 Windows 菜单 11 标定并保存。
+编码器原始计数按通道排列，反馈方向由标定符号修正。轮速单位为 counts/s，已含四倍频。车体物理速度到四轮计数的换算由 Windows 运动标定工具测得并保存。
 
 ## 接口用途
 
 - `MECANUM`、`WHEELS` 为定时开环百分比动作。
 - `SPEED`、`SPEEDW` 为定时轮速闭环动作，目标百分比按统一 Vmax 换算。
-- `MECANUM_MANUAL` 为菜单 13 可选的持续 PWM 控制，租期 250 ms，配合 `MECANUM_KEEP` 续期。
-- `SPEED_STREAM` 为连续四轮计数/秒目标，菜单 10/11 和菜单 13 闭环模式使用，租期 150 ms。
+- `MECANUM_MANUAL` 为键盘遥控可用的持续 PWM 控制，租期 250 ms，配合 `MECANUM_KEEP` 续期。
+- `SPEED_STREAM` 为连续四轮计数/秒目标，当前运动标定使用，租期 150 ms。
 - `CAL`、`CAL?`、`PID`、`PID?`、`SAVE` 用于标定、参数查询与 NVS 保存。
 - `STOP` 关闭输出；控制端 PING 心跳与各动作租期分别维护。
 

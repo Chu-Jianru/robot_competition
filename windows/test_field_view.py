@@ -1,6 +1,8 @@
 """Offline checks for unordered field calibration clicks."""
 
 from itertools import permutations
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 
 import cv2
@@ -34,6 +36,21 @@ class FieldCalibrationTest(unittest.TestCase):
             FieldCalibration.from_clicks(image, self.corners[[0, 1, 2, 2]])
         with self.assertRaisesRegex(ValueError, "蓝黄分界线"):
             FieldCalibration.from_clicks(image, self.corners)
+
+    def test_round_trip_preserves_measured_seam_off_geometric_centre(self):
+        square = np.repeat(np.repeat(self.square, 3, axis=0), 3, axis=1)
+        square[180:188] = square[179]
+        projection = FieldCalibration(self.corners, size=360)
+        image = cv2.warpPerspective(square, np.linalg.inv(projection.homography()), (200, 160))
+        calib = FieldCalibration.from_clicks(image, self.corners, size=360)
+        self.assertAlmostEqual(calib.seam_px, 187.5, delta=2)
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "field.json"
+            calib.save(path)
+            self.assertEqual(FieldCalibration.load(path).seam_px, calib.seam_px)
+        old_data = calib.to_dict()
+        del old_data["seam_px"]
+        self.assertIsNone(FieldCalibration.from_dict(old_data).seam_px)
 
 
 if __name__ == "__main__":

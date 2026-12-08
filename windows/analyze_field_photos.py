@@ -1,7 +1,6 @@
 """Offline photo review only. Never opens a camera or sends motion commands.
 
-Strict detections use the current production profile. Broad connected components
-are review proposals, NOT a block counter. Manual labels never enter detection.
+Red-block proposals come from the ONNX model. Manual labels never enter inference.
 """
 from __future__ import annotations
 
@@ -14,7 +13,6 @@ import numpy as np
 
 from field_vision import (HSV, image_to_world, _axes_from_colors, _pair_corners,
                           _centroid, _boundary_y)
-from red_blocks import RedBlockConfig, detect_red_blocks, load_red_config
 from scene_vision import inspect_image
 from tag_detector import detect_markers
 
@@ -56,9 +54,9 @@ def ground_side(image, detection):
     return side, counts
 
 
-def analyze(image, label=None, *, enhanced_tag=False):
+def analyze(image, label=None, *, enhanced_tag=False, block_detector=None):
     baseline = inspect_image(image, field_enabled=True,
-                             red_config=load_red_config(ROOT/'windows/red_block_profile.json'))
+                             red_enabled=block_detector is not None, detector=block_detector)
     baseline['automatic_field_px'] = baseline['field_px']
     baseline['field_source'] = 'automatic_unverified'
     corners = (label or {}).get('field_corners', [])
@@ -104,8 +102,7 @@ def analyze(image, label=None, *, enhanced_tag=False):
                 tags.append({'id': m.tag_id, 'corners_px': corners.tolist(),
                              'method': 'field_warp/' + m.method})
     proposals = []
-    broad = detect_red_blocks(image, RedBlockConfig(shape_filter=False, min_area_px=12))
-    for d in broad:
+    for d in baseline['red_detections']:
         if h is None:
             continue
         center = image_to_world(h, [d['center_px']])[0]
@@ -124,7 +121,7 @@ def analyze(image, label=None, *, enhanced_tag=False):
             near_tag |= float(np.linalg.norm(np.array(d['center_px'])-quad.mean(axis=0))) < 2.8*tag_side
         side, votes = ground_side(image, d)
         status = ('near_robot_review' if near_tag else 'group_or_shape_review'
-                  if area_mm2 > 800 or d['aspect_ratio'] < .55 or d['solidity'] < .8
+                  if area_mm2 > 800 or short / long < .55
                   else 'single_candidate')
         proposals.append({'center_px': list(d['center_px']), 'bbox_px': list(d['bbox_px']),
                           'contour_px': d['contour_px'].reshape(-1, 2).tolist(),
@@ -229,6 +226,21 @@ def annotate(files, path):
         cv2.destroyAllWindows()
 
 
+def contact(thumbnails, path):
+    while len(thumbnails) % 4:
+        thumbnails.append(np.full_like(thumbnails[0], 235))
+    save_image(path, np.vstack([np.hstack(thumbnails[i:i+4]) for i in range(0, len(thumbnails), 4)]))
+
+
+def thumbnail(image, title):
+    canvas = np.full((355, 350, 3), 235, np.uint8)
+    ratio = min(350/image.shape[1], 325/image.shape[0])
+    small = cv2.resize(image, None, fx=ratio, fy=ratio)
+    canvas[30:30+small.shape[0], :small.shape[1]] = small
+    cv2.putText(canvas, title, (5, 22), 0, .47, (20, 20, 20), 1)
+    return canvas
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--input', type=Path, default=DATA)
@@ -243,12 +255,14 @@ def main():
         annotate(files, label_path)
         return
     labels = json.loads(label_path.read_text(encoding='utf-8')) if label_path.exists() else {}
+    from onnx_blocks import build_detector
+    detector, _ = build_detector("onnx")
     args.output.mkdir(parents=True, exist_ok=True)
     rows, thumbnails = [], []
     for p in files:
         image = read_image(p)
         label = labels.get(p.name, {})
-        baseline, tags, proposals, view = analyze(image, label)
+        baseline, tags, proposals, view = analyze(image, label, block_detector=detector)
         row = {'file': p.name, 'image_size': [image.shape[1], image.shape[0]],
                'field_detected': baseline['homography'] is not None,
                'field_source': baseline['field_source'],

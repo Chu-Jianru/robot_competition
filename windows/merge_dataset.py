@@ -5,7 +5,7 @@
 
 规则：
 - 图片按 `<prefix>_NNN.jpg` 复制进目标 `frames/`，不删除源目录；
-- 目标 `labels.json` 里已有的条目原样保留，新图片写入空框或 HSV 预填框；
+- 目标 `labels.json` 里已有的条目原样保留，新图片加入待标注队列；
 - 每张图在 `sources.json` 里记下来源路径和原文件名，便于追溯。
 
 用法：
@@ -28,10 +28,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from daily_tools import saved_text                                   # noqa: E402
 from label_boxes import load_store, save_store                      # noqa: E402
-from red_blocks import load_red_config, prelabel_boxes              # noqa: E402
 
 IMAGE_SUFFIXES = (".jpg", ".jpeg", ".png", ".bmp")
-HERE = Path(__file__).resolve().parent
 
 
 def image_folder(source: Path) -> Path:
@@ -53,8 +51,7 @@ def next_number(frames: Path, prefix: str) -> int:
     return highest + 1
 
 
-def merge(target: Path, source: Path, prefix: str = "photo", prefill: bool = True,
-          config=None) -> dict:
+def merge(target: Path, source: Path, prefix: str = "photo") -> dict:
     frames = target / "frames"
     frames.mkdir(parents=True, exist_ok=True)
     labels_path = frames / "labels.json"
@@ -78,9 +75,6 @@ def merge(target: Path, source: Path, prefix: str = "photo", prefill: bool = Tru
             continue
         buffer.tofile(str(frames / name))
         entry = store["images"].setdefault(name, {"boxes": [], "reviewed": False})
-        if not entry.get("boxes") and prefill and config is not None:
-            entry["boxes"] = prelabel_boxes(image, config)
-            entry["auto"] = True
         entry["width"], entry["height"] = int(image.shape[1]), int(image.shape[0])
         sources[name] = {"from": str(path.resolve()), "merged": time.strftime("%Y-%m-%d %H:%M:%S")}
         added += 1
@@ -97,14 +91,9 @@ def main() -> int:
     parser.add_argument("--target", type=Path, required=True, help="主数据集目录")
     parser.add_argument("--source", type=Path, required=True, help="要并进来的目录（含 frames/ 或图片）")
     parser.add_argument("--prefix", default="photo", help="新文件名前缀")
-    parser.add_argument("--no-prefill", action="store_true", help="不预填 HSV 框")
     args = parser.parse_args()
 
-    config = None
-    if not args.no_prefill:
-        profile = HERE / "red_block_profile.json"
-        config = load_red_config(profile) if profile.exists() else None
-    result = merge(args.target, args.source, args.prefix, not args.no_prefill, config)
+    result = merge(args.target, args.source, args.prefix)
     print(f"并入 {result['added']} 张，跳过 {result['skipped']} 张；"
           f"标注文件现在共 {result['total_images']} 条")
     print(saved_text(f"标注：{result['labels']}"))

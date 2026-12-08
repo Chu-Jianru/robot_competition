@@ -169,7 +169,7 @@ class WheelCalibrationPanel:
             self.running = False
             self.raised.set(False)
             if data["valid"]:
-                self.status.set("标定已保存。断开后，可用菜单 11 做车体标定。")
+                self.status.set("标定已保存。需要运动标定时，可用日常工具.cmd --action task-config。")
                 self.calibration.set(f"板载标定有效 · {data['vmax']:.0f} 计数/秒")
             else:
                 self.status.set("设备未保存有效的轮速标定，可查看诊断日志。")

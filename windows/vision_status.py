@@ -5,6 +5,7 @@ import sys
 
 WAIT_REASONS = {
     "vision stale": "画面已过期，等待实时新帧。",
+    "vision frame failed": "当前帧处理失败，等待下一张画面。",
     "waiting for camera": "等待手机画面。检查 USB 数据线和手机调试授权。",
     "waiting for field orientation": "暂未确认场地方向。让蓝、黄两区同时入镜。",
     "field calibration unavailable": "缺少可用的四角标定。当前为像素识别，可用菜单 1 标定。",
@@ -44,6 +45,8 @@ def vision_wait_reason(label, scene=None):
         reason += f" 当前 {observed}，标定 {expected}。"
     if scene and scene.get("tag_error"):
         reason += f" Tag 检测错误 · {scene['tag_error']}"
+    if scene and scene.get("vision_frame_error"):
+        reason += f" {scene['vision_frame_error']}"
     return reason
 
 

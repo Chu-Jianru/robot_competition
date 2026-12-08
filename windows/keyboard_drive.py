@@ -296,7 +296,7 @@ def port_hint(message: str):
             return ("Windows 还未打开蓝牙串口。关闭旧遥控、任务和轮速面板，确认底盘独立供电，"
                     "再重启 ESP32 并重连 PushRobot-ESP32；若端口变了，请用 --port 指定新的传出端口。")
         return ("底盘有回包但没走完握手：多半是回包卡在某个阶段（轮位或固件版本不符），"
-                "先用菜单 9 的轮速面板连一次，核对 CAPS、LAYOUT 回读后再来。")
+                "可用轮速面板（启动日常工具时传 --action panel）核对 CAPS、LAYOUT 回读。")
     if "设备超过" in message or "无应答" in message:
         return ("已连接的底盘停止回包，可能是蓝牙 SPP 掉线或底盘掉电。"
                 "先检查供电并重连 PushRobot-ESP32；不用 --camera 可单独排查蓝牙。")
@@ -331,10 +331,10 @@ def main() -> int:
     parser.add_argument("--scrcpy-dir", type=Path, help="scrcpy 5.0.1 目录（默认同任务入口）")
     parser.add_argument("--calibration", type=Path, help="场地标定（默认 windows/field_calib.json）")
     parser.add_argument("--rotate", default="90", choices=("0", "90", "180", "270", "auto"),
-                        help="相机画面朝向；默认 90 与菜单 10/11/12 和现有场地标定一致，"
+                        help="相机画面朝向；默认 90 与自主清扫和现有场地标定一致，"
                              "auto 按蓝黄地面自动判断")
-    parser.add_argument("--detector", choices=("auto", "hsv", "onnx"), default="auto",
-                        help="红块来源；auto=有模型就用 onnx，否则 hsv")
+    parser.add_argument("--detector", choices=("auto", "onnx"), default="auto",
+                        help="优先使用 ONNX，出错时自动启用备选检测")
     args = parser.parse_args()
     print("给车上电，关闭底盘工作台和自主任务后再连接。")
     port = args.port.strip().upper()

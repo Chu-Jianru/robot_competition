@@ -13,21 +13,25 @@ from detection_flags import obstacles_enabled, set_obstacles
 ROOT = Path(__file__).resolve().parent.parent
 SCRCPY = Path(r'E:\scrcpy\scrcpy-win64-v5.0.1')
 CALIB = ROOT/'windows/field_calib.json'
-TASK_CONFIG = ROOT/'windows/task_drive.json'
 ACTIONS = {
-    '1': ('capture', '实时看图、拍照和场地标定'),
-    '2': ('tag', '看 tag 和台架红块检测'),
-    '5': ('pose', '按场地标定查看车辆位置'),
-    '6': ('results', '查看已有识别结果'),
-    '7': ('label', '标注照片'),
-    '8': ('usb', '检查手机 USB 连接'),
-    '9': ('panel', '连接底盘与轮速标定'),
-    '10': ('task', '运行自主清扫任务'),
-    '11': ('task-config', '用相机和四轮编码器自动标定（车会动）'),
-    '12': ('task-preview', '预览自主清扫策略（不接底盘）'),
-    '13': ('keyboard', '键盘遥控小车'),
-    '14': ('obstacles', '切换障碍（对方车体）检测开关'),
-    '15': ('bluetooth-probe', '蓝牙握手静止探针（不驱动电机）'),
+    '1': ('capture', '手机取图、拍照和场地标定'),
+    '2': ('tag', 'Tag 和红块检测'),
+    '3': ('task', '运行自主清扫（从开局开始）'),
+    '4': ('task-clusters', '直接逐群清扫（跳过开局和沿墙阶段）'),
+    '5': ('preview', '预览清扫策略（不接底盘）'),
+    '6': ('keyboard', '键盘遥控小车'),
+    '7': ('obstacles', '切换障碍（对方车体）检测开关'),
+}
+PREVIEWS = {
+    '1': ('task-preview', '从开局开始'),
+    '2': ('task-preview-clusters', '直接逐群清扫'),
+}
+TASK_OPTIONS = {
+    'task': (),
+    'task-clusters': ('--start-stage', 'clusters'),
+    'task-config': ('--configure',),
+    'task-preview': ('--preview',),
+    'task-preview-clusters': ('--preview', '--start-stage', 'clusters'),
 }
 
 
@@ -67,14 +71,6 @@ def saved_text(text):
     return f'\x1b[1;32m{text}\x1b[0m' if enable_console_color() else text
 
 
-def has_encoder_calibration():
-    try:
-        saved = json.loads(TASK_CONFIG.read_text(encoding='utf-8'))
-    except (OSError, ValueError):
-        return False
-    return isinstance(saved, dict) and 'forward_counts_per_mm' in saved
-
-
 def choose_batch():
     print('\n1  无车照片（第二批）\n2  带车照片（第一批）\n0  返回')
     value = input('请选择：').strip()
@@ -84,9 +80,8 @@ def choose_batch():
 def command(action, *, batch='no_robot'):
     python = sys.executable
     camera = ['--scrcpy-dir', str(SCRCPY), '--rotate', '90', '--max-size', '1280']
-    if action in ('task', 'task-config', 'task-preview'):
-        args = [python, str(ROOT/'windows/run_task.py'), *camera]
-        return args + {'task': [], 'task-config': ['--configure'], 'task-preview': ['--preview']}[action]
+    if action in TASK_OPTIONS:
+        return [python, str(ROOT/'windows/run_task.py'), *camera, *TASK_OPTIONS[action]]
     if action in ('capture', 'tag', 'pose'):
         args = [python, str(ROOT/'windows/capture_hi.py'), *camera, '--no-fallback']
         if action == 'capture':
@@ -124,7 +119,7 @@ def launch(action, *, batch=None, dry_run=False):
             return 0
         set_obstacles(enabled)
         state = '已打开' if enabled else '已关闭'
-        print(menu_text(f'障碍（对方车体）检测{state}，下次启动菜单 10/11/12/13 时生效。',
+        print(menu_text(f'障碍（对方车体）检测{state}，下次启动清扫、预览、遥控或运动标定时生效。',
                         32 if enabled else 33))
         return 0
     if dry_run:
@@ -132,7 +127,7 @@ def launch(action, *, batch=None, dry_run=False):
         return 0
     if action == 'usb':
         return 0 if check_phone(report_success=True) else 1
-    if action == 'task':
+    if action in ('task', 'task-clusters'):
         print('给底盘上电并关闭调试面板。车可以从场内任意位置、任意朝向起步。')
         print('任务窗口按 B 选蓝方、Y 选黄方，显示 SPACE start 时按空格。Q 或 Esc 停车退出。')
     if action in ('results', 'label') and batch is None:
@@ -169,9 +164,17 @@ def launch(action, *, batch=None, dry_run=False):
     return status
 
 
-def run_menu_action(choice, *, batch=None):
-    action = ACTIONS[choice][0]
+def run_action(action, *, batch=None):
     try:
+        if action == 'preview':
+            for number, (_, title) in PREVIEWS.items():
+                print(f'{number}  {title}')
+            print('0  返回主菜单')
+            while (choice := input('请选择：').strip()) not in PREVIEWS:
+                if choice in ('', '0'):
+                    return 0
+                print(menu_text('请输入子菜单中的编号。', 31))
+            action = PREVIEWS[choice][0]
         status = launch(action, batch=batch)
     except (EOFError, KeyboardInterrupt):
         status = 130
@@ -185,9 +188,13 @@ def run_menu_action(choice, *, batch=None):
     return status
 
 
+def run_menu_action(choice):
+    return run_action(ACTIONS[choice][0])
+
+
 def show_menu():
     print('\n清扫机器人 · 日常工具')
-    print(f"场地标定 {'已有' if CALIB.is_file() else '待完成'}，编码器运动标定 {'已有' if has_encoder_calibration() else '待完成'}，"
+    print(f"场地标定 {'已有' if CALIB.is_file() else '待完成'}，"
           f"障碍检测 {'已打开' if obstacles_enabled() else '已关闭'}")
     for number, (_, title) in ACTIONS.items():
         print(f'{number}  {title}')
@@ -314,9 +321,9 @@ def camera_available(serial, *, output=None, report_busy=True):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     modes = parser.add_mutually_exclusive_group()
-    modes.add_argument('--action', choices=[a[0] for a in ACTIONS.values()])
-    # 兼容已复制到本机的旧 PowerShell 启动脚本。
-    modes.add_argument('--phone-flow', action='store_true', help=argparse.SUPPRESS)
+    cli_actions = {action for action, _ in ACTIONS.values()} - {'preview'}
+    cli_actions.update(TASK_OPTIONS, ('pose', 'results', 'label', 'usb', 'panel', 'bluetooth-probe'))
+    modes.add_argument('--action', choices=sorted(cli_actions))
     modes.add_argument('--check-phone', action='store_true', help='仅检查 USB 识别与授权')
     parser.add_argument('--batch', choices=['no_robot', 'with_robot'])
     parser.add_argument('--dry-run', action='store_true', help='只打印命令，不启动工具')
@@ -328,14 +335,11 @@ def main():
     if args.dry_run and not args.action:
         parser.error('--dry-run 需要 --action')
     if args.check_phone:
-        return run_menu_action('8')
+        return run_action('usb')
     if args.action:
         if args.dry_run:
             return launch(args.action, batch=args.batch, dry_run=True)
-        choice = next(number for number, (action, _) in ACTIONS.items() if action == args.action)
-        return run_menu_action(choice, batch=args.batch)
-    if args.phone_flow:
-        run_menu_action('8')
+        return run_action(args.action, batch=args.batch)
     show_menu()
     while True:
         try:

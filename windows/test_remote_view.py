@@ -97,14 +97,14 @@ class OpenTest(unittest.TestCase):
         vision = self.vision()
         fake = self.fake_run_task(vision)
         with patch.dict(sys.modules, {"run_task": fake}):
-            view = RemoteView.open(rotate="90", detector="hsv")
+            view = RemoteView.open(rotate="90", detector="onnx")
         self.assertIsInstance(view, RemoteView)
         vision.camera.start.assert_called_once_with()
         vision.thread.start.assert_called_once_with()
         options, calib = fake.task_vision.call_args.args
         self.assertEqual(calib, "calib")
         self.assertEqual(options.rotate, 90)
-        self.assertEqual(options.detector, "hsv")
+        self.assertEqual(options.detector, "onnx")
         self.assertEqual(options.scrcpy_dir, Path("default-scrcpy"))
         self.assertEqual(options.calibration, Path("default-calib.json"))
         self.assertEqual(fake.optional_calibration.call_args.args[0], Path("default-calib.json"))

@@ -60,15 +60,12 @@ class BuildDetectorTest(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             build_detector("onnx", Path("no_such_model.onnx"), quiet=True)
 
-    def test_explicit_hsv_wins_even_with_a_model(self):
-        with mock.patch("onnx_blocks.OnnxBlockDetector") as fake:
-            detector, label = build_detector("hsv", Path("whatever.onnx"), quiet=True)
-        self.assertIsNone(detector)
-        self.assertEqual(label, "HSV")
-        fake.assert_not_called()
+    def test_manual_hsv_selection_is_rejected(self):
+        with self.assertRaises(ValueError):
+            build_detector("hsv", quiet=True)
 
     def test_auto_builds_onnx_when_the_model_exists(self):
-        with mock.patch("onnx_blocks.Path.exists", return_value=True), \
+        with mock.patch("onnx_blocks.Path.is_file", return_value=True), \
                 mock.patch("onnx_blocks.OnnxBlockDetector") as fake:
             fake.return_value.provider = "CPUExecutionProvider"
             detector, label = build_detector("auto", Path("model.onnx"), quiet=True)
@@ -76,8 +73,9 @@ class BuildDetectorTest(unittest.TestCase):
         self.assertIsNotNone(detector)
         self.assertIn("ONNX", label)
 
-    def test_live_mode_falls_back_when_required_model_cannot_initialize(self):
+    def test_live_mode_keeps_fallback_when_onnx_cannot_initialize(self):
         with mock.patch("onnx_blocks.build_detector", side_effect=RuntimeError("missing runtime")):
+            self.assertEqual(build_live_detector("auto"), (None, "HSV"))
             self.assertEqual(build_live_detector("onnx"), (None, "HSV"))
 
     def test_runtime_failure_falls_back_once_without_retrying_each_frame(self):

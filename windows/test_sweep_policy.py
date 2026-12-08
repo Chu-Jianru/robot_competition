@@ -8,7 +8,7 @@ from chassis_link import STREAM_SEND_MARGIN_S, wheel_pwm
 from run_task import SweepPolicy, can_start
 from sweep_policy import (BRUSH_HALF, BRUSH_REACH, CLUSTER_MAX_SPAN, CORNER_DUTY,
                           DELIVERY_MIN_Y, FENCE_INNER, FOCUS_RETRY_LIMIT, LANE_MEMORY_MAX_S, LANE_MEMORY_S,
-                          MIN_WHEEL_PWM, NORTH, NORTH_PUSH_FINISH, OUTLINE,
+                          MIN_WHEEL_PWM, NORTH, NORTH_PUSH_FINISH, OPENING_PUSH_FINISH, OUTLINE,
                           PUSH_ENTRY_TOLERANCE, RECOVER_LIMIT, SHORT_LEASE_S,
                           TRAVEL_DUTY, TURN_DUTY, TURN_SWEEP_TOLERANCE, UNLOAD_CLEAR,
                           UNLOAD_RETREAT, UNLOAD_TOLERANCE, WALL_PLAN_SCALE, WALL_WAYPOINT_TOLERANCE,
@@ -1228,6 +1228,50 @@ class WallContactTest(unittest.TestCase):
 
 
 class OpeningAndWaypointTest(unittest.TestCase):
+    def test_opening_wall_target_is_approached_before_unloading_on_either_side(self):
+        for side, yaw in ((-1, math.pi), (1, 0.)):
+            with self.subTest(side=side):
+                p = SweepPolicy()
+                target = (side * (FENCE_INNER - .010), .18)
+                p.update(scene((side * .493, .18, yaw), [target]))
+                p.route = p.plan(0.)
+                self.assertIn(target, p.route.targets)
+                self.assertAlmostEqual(p.route.legs[0].point[0], side * OPENING_PUSH_FINISH)
+                p.progress_pose, p.progress_time = p.pose, 0.
+                p.update(scene((side * .493, .18, yaw), [target], .1))
+                self.assertGreater(p.step(.1)[0], 0.)
+                self.assertEqual(p.leg_index, 0)
+                p.update(scene((side * .535, .18, yaw), [target], .3))
+                self.assertEqual(p.step(.3), ZERO)
+                self.assertTrue(p.unloading())
+                self.assertAlmostEqual(p.route.legs[1].point[0], side * (.535 - UNLOAD_RETREAT))
+
+    def test_opening_pushes_the_missed_entry_wall_block_in_the_opposite_direction_once(self):
+        for side, yaw in ((-1, math.pi), (1, 0.)):
+            with self.subTest(side=side):
+                p = SweepPolicy()
+                entry = (-side * .58, .18)
+                far = (side * .58, .18)
+                row = [entry, (-side * .2, .18), (side * .2, .18), far]
+                p.update(scene((-side * .35, .18, yaw), row))
+                p.route = p.plan(0.)
+                self.assertEqual(p.route.wall, side)
+                self.assertIn(far, p.route.targets)
+                self.assertNotIn(entry, p.route.targets)
+                p.leg_index = len(p.route.legs) - 1
+                p.unload_start = p.route.legs[-2].point
+                unload_end = p.route.legs[-1].point
+                p.update(scene((*unload_end, yaw), [entry, far, (-side * .58, .4)], .5))
+                self.assertEqual(p.step(.5), ZERO)
+                self.assertEqual(p.stage, 'opening')
+                p.route = p.plan(.8)
+                self.assertEqual(p.route.wall, -side)
+                self.assertEqual(p.route.targets, (entry,))
+                self.assertTrue(p.transit_clear(p.route.legs[-2].point, p.route.legs[-1].point,
+                                                p.route.legs[-1].yaw, ()))
+                p.finish_sweep(2., 'finished follow-up')
+                self.assertEqual(p.stage, 'wall')
+
     def test_opening_push_does_not_reverse_its_turn_on_an_unsettled_frame(self):
         p = SweepPolicy()
         blocks = [(.18, .12), (.30, .12)]

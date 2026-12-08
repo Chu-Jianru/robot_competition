@@ -14,9 +14,9 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from analyze_field_photos import ROOT, analyze, read_image, save_image
-from calibrated_blocks import detect_calibrated_blocks, robot_regions
-from optimize_field_photos import contact, thumbnail
+from analyze_field_photos import ROOT, analyze, contact, read_image, save_image, thumbnail
+from calibrated_blocks import robot_regions
+from onnx_blocks import DEFAULT_MODEL, build_detector
 
 
 def run(input_folder, output, *, ignore_labels=False, expect_no_robot=False):
@@ -26,10 +26,12 @@ def run(input_folder, output, *, ignore_labels=False, expect_no_robot=False):
     path = input_folder/'annotations.json'
     label_bytes = path.read_bytes() if path.exists() and not ignore_labels else None
     labels = json.loads(label_bytes.decode('utf-8')) if label_bytes is not None else {}
-    modules = ['calibrated_blocks.py', 'photo_tag.py', 'tag_detector.py',
+    modules = ['models/red_block.onnx', 'onnx_blocks.py', 'detect_onnx.py',
+               'calibrated_blocks.py', 'photo_tag.py', 'tag_detector.py',
                'field_vision.py', 'analyze_field_photos.py', 'scene_vision.py',
-               'red_blocks.py', 'red_block_profile.json', 'detect_field_batch.py']
+               'detect_field_batch.py']
     hashes = {name: hashlib.sha256((ROOT/'windows'/name).read_bytes()).hexdigest() for name in modules}
+    detector, _ = build_detector("onnx", DEFAULT_MODEL)
     output.mkdir(parents=True, exist_ok=True)
     if label_bytes is not None:
         (output/'annotations_used.json').write_bytes(label_bytes)
@@ -49,8 +51,9 @@ def run(input_folder, output, *, ignore_labels=False, expect_no_robot=False):
             calibration_warning = 'incomplete_manual_corners_ignored'
             usable_corners = []
         started = time.perf_counter()
-        field, tags, _, _ = analyze(image, {'field_corners': usable_corners}, enhanced_tag=True)
-        detections = detect_calibrated_blocks(image, field['homography'], tags)
+        field, tags, _, _ = analyze(image, {'field_corners': usable_corners},
+                                    enhanced_tag=True, block_detector=detector)
+        detections = field['red_detections']
         bodies = []
         if field['homography'] is not None:
             transform = np.float64([[1000, 0, 640], [0, -1000, 640], [0, 0, 1]]) @ field['homography']

@@ -68,11 +68,11 @@ def find_seam(blue, yellow):
     return seam if abs(seam - height / 2) <= height * .025 else None
 
 
-def supports_seam(blue, yellow, seam):
-    """Check current colour on both sides of a recently measured seam."""
+def supports_seam(blue, yellow, seam, *, outer_fraction=.12):
+    """Check current floor colours on both sides of a known seam."""
     height, width = blue.shape
     row = round(seam)
-    inner, outer = round(height * .035), round(height * .12)
+    inner, outer = round(height * .035), round(height * outer_fraction)
     if not outer <= row < height - outer:
         return False
     north, south = slice(row - outer, row - inner), slice(row + inner, row + outer)

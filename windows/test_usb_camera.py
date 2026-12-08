@@ -7,8 +7,9 @@ from pathlib import Path
 from subprocess import CompletedProcess, DEVNULL, TimeoutExpired
 import tempfile
 import threading
+from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import av
 import cv2
@@ -95,6 +96,63 @@ class CameraChecks(unittest.TestCase):
         ])
         for call in run.call_args_list:
             self.assertEqual(call.kwargs, dict(stdout=DEVNULL, stderr=DEVNULL, timeout=3))
+
+    def test_adb_resources_and_lock_are_released_when_stopping_process_fails(self):
+        camera = UsbCamera('.', serial='PHONE')
+        camera.port = 12345
+        camera.remote_file = '/data/local/tmp/scrcpy-vision-test.jar'
+        camera.process = Mock()
+        camera.process.wait.side_effect = TimeoutExpired(['adb'], 3)
+        camera.process.terminate.side_effect = OSError("process ended during terminate")
+        camera.reader = threading.Thread()
+        camera.log_reader = threading.Thread()
+        lease = camera._lease = Mock()
+        with patch('usb_camera.subprocess.run', return_value=CompletedProcess([], 0)) as run:
+            with self.assertRaisesRegex(OSError, "process ended"):
+                camera.close()
+        camera.process.terminate.assert_called_once()
+        self.assertEqual(run.call_count, 2)
+        lease.close.assert_called_once()
+        self.assertIsNone(camera._lease)
+
+    def test_retry_recovers_after_camera_close_raises(self):
+        recovered = threading.Event()
+        next_frame = object()
+        sessions = []
+
+        def factory(attempt):
+            session = SimpleNamespace(stop=threading.Event(), error=None, close=Mock())
+            sessions.append(session)
+            if attempt == 0:
+                def fail():
+                    session.latest.put(object())
+                    raise OSError("USB disconnected")
+                session.start = fail
+                session.close.side_effect = RuntimeError("cleanup failed")
+            else:
+                self.assertIsNone(camera.latest.get()[0])
+                session.start = lambda: session.latest.put(next_frame)
+            return session
+
+        def report(message, **_):
+            if "自动重连成功" in message:
+                recovered.set()
+
+        camera = RetryingCamera(factory, retry_s=.01)
+        with (patch("usb_camera.print", side_effect=report) as output,
+              patch("threading.excepthook") as uncaught):
+            camera.start()
+            try:
+                self.assertTrue(recovered.wait(2.))
+                self.assertEqual(camera.latest.get()[::2], (next_frame, 2))
+                self.assertIsNone(camera.error)
+            finally:
+                camera.close()
+        uncaught.assert_not_called()
+        self.assertEqual(len(sessions), 2)
+        for session in sessions:
+            session.close.assert_called_once()
+        self.assertTrue(any("cleanup failed" in call.args[0] for call in output.call_args_list))
 
     def test_retry_closes_previous_connection_and_keeps_frame_sequence(self):
         cameras = []

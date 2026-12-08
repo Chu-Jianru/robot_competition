@@ -33,7 +33,7 @@ class MergeTest(unittest.TestCase):
             for index in range(2):
                 cv2.imwrite(str(source / f"photo_{index + 1:03d}.jpg"), scene())
 
-            result = merge(target, root / "photos", "photo", prefill=False)
+            result = merge(target, root / "photos", "photo")
             self.assertEqual(result["added"], 2)
             self.assertEqual(result["total_images"], 3)
             store = json.loads((target / "frames" / "labels.json").read_text(encoding="utf-8"))
@@ -49,8 +49,8 @@ class MergeTest(unittest.TestCase):
             source.mkdir(parents=True)
             for index in range(2):
                 cv2.imwrite(str(source / f"p{index}.jpg"), scene())
-            merge(target, source, "photo", prefill=False)
-            second = merge(target, source, "photo", prefill=False)
+            merge(target, source, "photo")
+            second = merge(target, source, "photo")
             self.assertEqual(second["added"], 2)
             self.assertEqual(second["total_images"], 4)
 

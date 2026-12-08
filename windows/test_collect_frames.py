@@ -1,4 +1,4 @@
-"""Offline checks for frame capture helpers: numbering and HSV pre-labelling."""
+"""Offline checks for frame capture helpers: numbering and saving."""
 import tempfile
 import unittest
 from pathlib import Path
@@ -6,8 +6,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from collect_red_frames import next_frame_index, prelabel_boxes, save_frame
-from red_blocks import RedBlockConfig
+from collect_red_frames import next_frame_index, save_frame
 
 
 def scene():
@@ -15,25 +14,6 @@ def scene():
     image[:] = (240, 60, 0)          # blue floor (BGR)
     image[100:122, 150:172] = (0, 0, 220)   # a 22 px red block
     return image
-
-
-class PrelabelTest(unittest.TestCase):
-    def test_red_block_is_pre_filled_as_a_box(self):
-        boxes = prelabel_boxes(scene(), RedBlockConfig())
-        self.assertEqual(len(boxes), 1)
-        x, y, w, h = boxes[0]
-        self.assertTrue(abs(x - 150) <= 3 and abs(y - 100) <= 3, boxes)
-        self.assertTrue(abs(w - 22) <= 4 and abs(h - 22) <= 4, boxes)
-
-    def test_blue_floor_alone_gives_no_boxes(self):
-        image = scene()
-        image[100:122, 150:172] = (240, 60, 0)
-        self.assertEqual(prelabel_boxes(image, RedBlockConfig()), [])
-
-    def test_default_config_is_used_when_none_is_given(self):
-        # Passing None means "use the default colour profile"; disabling prefill
-        # is the caller's decision, not this helper's.
-        self.assertEqual(len(prelabel_boxes(scene(), None)), 1)
 
 
 class NumberingTest(unittest.TestCase):
@@ -52,7 +32,7 @@ class NumberingTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             rows = []
-            name = save_frame(scene(), 100, root, rows, start_index=8)
+            name = save_frame(scene(), root, rows, start_index=8)
             self.assertEqual(name, "frame_00008.jpg")
             self.assertTrue((root / name).exists())
             self.assertEqual(rows[0]["file"], "frame_00008.jpg")

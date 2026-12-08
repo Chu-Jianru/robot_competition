@@ -44,17 +44,18 @@ def is_validation(name: str, val_every: int) -> bool:
 
 
 def export(folder: Path, out: Path, *, val_every: int = 5,
-           include_unreviewed: bool = False, class_name: str = "red_block") -> dict:
-    labels_path = folder / "labels.json"
-    if not labels_path.exists() and (folder / "frames" / "labels.json").exists():
-        # label_boxes.py writes next to the images, i.e. inside frames/.
-        labels_path = folder / "frames" / "labels.json"
+           include_unreviewed: bool = False, class_name: str = "red_block",
+           sync: bool = False) -> dict:
+    labels_path = folder / "frames" / "labels.json"
+    if not labels_path.exists():
+        labels_path = folder / "labels.json"
     if not labels_path.exists():
         raise ValueError(f"缺少 {labels_path}；先用 label_boxes.py 标注")
     store = json.loads(labels_path.read_text(encoding="utf-8"))
     images = store.get("images", {})
     stats = {"images_train": 0, "images_val": 0, "boxes_train": 0, "boxes_val": 0,
              "skipped_unreviewed": 0, "skipped_missing": 0, "bad_boxes": 0}
+    exported = {"train": set(), "val": set()}
     for split in ("train", "val"):
         (out / "images" / split).mkdir(parents=True, exist_ok=True)
         (out / "labels" / split).mkdir(parents=True, exist_ok=True)
@@ -85,8 +86,18 @@ def export(folder: Path, out: Path, *, val_every: int = 5,
         shutil.copy2(source, out / "images" / split / name)
         (out / "labels" / split / (Path(name).stem + ".txt")).write_text(
             "\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
+        exported[split].add(name)
         stats[f"images_{split}"] += 1
         stats[f"boxes_{split}"] += len(lines)
+    if sync:
+        for split, names in exported.items():
+            labels = {Path(name).with_suffix(".txt").name for name in names}
+            for kind, expected, suffixes in (("images", names, IMAGE_SUFFIXES),
+                                             ("labels", labels, (".txt",))):
+                for path in (out / kind / split).iterdir():
+                    if (path.is_file() and path.suffix.lower() in suffixes
+                            and path.name not in expected):
+                        path.unlink()
     (out / "data.yaml").write_text(
         f"path: {out.resolve().as_posix()}\n"
         "train: images/train\n"
@@ -106,12 +117,13 @@ def main() -> int:
     parser.add_argument("--val-every", type=int, default=5, help="每 N 张取一张做验证集")
     parser.add_argument("--include-unreviewed", action="store_true")
     parser.add_argument("--class-name", default="red_block")
+    parser.add_argument("--sync", action="store_true", help="清除导出目录内已失效的图片和标签")
     args = parser.parse_args()
     out = args.out or (args.folder / "yolo")
     try:
         stats = export(args.folder, out, val_every=args.val_every,
                        include_unreviewed=args.include_unreviewed,
-                       class_name=args.class_name)
+                       class_name=args.class_name, sync=args.sync)
     except ValueError as error:
         print(error, file=sys.stderr)
         return 2

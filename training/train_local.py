@@ -30,7 +30,7 @@ def check_torch():
     try:
         import torch
     except ImportError:
-        print("没有安装 PyTorch。先运行 windows\\训练红块模型.cmd，或手动：\n"
+        print("没有安装 PyTorch。先运行 training\\训练红块模型.cmd，或手动：\n"
               "  pip install torch torchvision --index-url https://download.pytorch.org/whl/cu121\n"
               "  pip install ultralytics onnx onnxruntime", file=sys.stderr)
         return None
@@ -58,23 +58,20 @@ def dataset_fingerprint(yolo_dir: Path) -> str:
     return h.hexdigest()
 
 
-def ensure_dataset(yolo_dir: Path) -> None:
-    """Re-export the YOLO set when labels.json is newer than the export.
-
-    The exporter is the single source of truth: it copies reviewed boxes from
-    labels.json. Running it here means "train" always means "train on whatever
-    is currently annotated", instead of silently training on an old export.
-    """
+def ensure_dataset(data: Path) -> None:
+    """Refresh a managed YOLO export from the saved annotations before training."""
     import subprocess
-    labels = yolo_dir.parent / "frames" / "labels.json"
-    export_json = yolo_dir / "export.json"
-    if not labels.exists():
+    yolo_dir = data.parent
+    source = yolo_dir.parent
+    labels = source / "frames" / "labels.json"
+    if data != DEFAULT_DATA and (data.name != "data.yaml" or yolo_dir.name != "yolo"
+                                 or not labels.is_file()):
         return
-    if export_json.exists() and export_json.stat().st_mtime >= labels.stat().st_mtime:
-        return
-    print(f"标注 {labels.name} 比导出结果新，先重新导出数据集 …")
+    if not labels.is_file():
+        raise SystemExit(f"找不到最新标注 {labels}，请先保存复核结果。")
+    print("正在从已保存的人工复核标注重新导出训练集 …", flush=True)
     cmd = [sys.executable, str(ROOT / "windows" / "export_yolo.py"),
-           str(yolo_dir.parent), "--val-every", "5"]
+           str(source), "--out", str(yolo_dir), "--val-every", "5", "--sync"]
     code = subprocess.call(cmd, cwd=str(ROOT))
     if code != 0:
         raise SystemExit(f"导出数据集失败（返回码 {code}）")
@@ -105,13 +102,13 @@ def main() -> int:
     if args.device != "cpu" and not torch.cuda.is_available():
         print("CUDA 不可用，改用 CPU（会慢很多）。想快就装 CUDA 版 PyTorch。")
         args.device = "cpu"
-    if not args.data.exists():
+    args.data = args.data.resolve()
+    ensure_dataset(args.data)
+    if not args.data.is_file():
         print(f"找不到数据集 {args.data}；先跑 windows\\export_yolo.py", file=sys.stderr)
         return 2
 
-    # 训练前把标注同步到 yolo 目录，保证“训练”用的是最新标注而不是旧导出。
     yolo_dir = args.data.parent
-    ensure_dataset(yolo_dir)
     stale = [p for p in (yolo_dir / "labels").glob("*.cache")]
     for p in stale:
         p.unlink(missing_ok=True)
@@ -161,7 +158,6 @@ def main() -> int:
     args.out.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(exported, args.out)
     print(f"\nONNX 已放到 {args.out}")
-    print("下一步：双击 windows\\比较红块检测.cmd，对比 HSV 与模型的精度和耗时。")
     return 0
 
 

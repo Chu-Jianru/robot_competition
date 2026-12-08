@@ -7,9 +7,8 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from analyze_field_photos import read_image, save_image
+from analyze_field_photos import contact, read_image, save_image, thumbnail
 from evaluate_field_labels import match_points
-from optimize_field_photos import contact, thumbnail
 
 
 def evaluate(prediction_path, folder, output):

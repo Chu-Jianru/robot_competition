@@ -305,7 +305,7 @@ def measure_drive(vision, link, layout, max_age, stream_reserve, *, check_obstac
     if check_obstacles:
         print("近车障碍候选会先观察约半秒，稳定时通常约 0.2 秒确认；退出时会保存排查图。", flush=True)
     else:
-        print("菜单 11 暂停近车障碍判定，请在空场地标定。", flush=True)
+        print("已暂停近车障碍判定，请在空场地标定。", flush=True)
     print("画面显示 READY 后按空格，车会依次往返平移和转向。Q / Esc 停车退出。", flush=True)
     history = deque(maxlen=5)
     gains = [[], [], []]
@@ -408,7 +408,7 @@ def measure_drive(vision, link, layout, max_age, stream_reserve, *, check_obstac
                 label = "Bluetooth unavailable | Detection only"
             ready = waiting is None and not link_problem
             if vision.error:
-                visual_detail = f"视觉线程异常 · {vision.error}。重新打开菜单 11 可重启检测。"
+                visual_detail = f"视觉线程异常 · {vision.error}。重新打开运动标定可重启检测。"
             elif camera.error:
                 visual_detail = f"手机取流异常 · {camera.error}。正在自动重连。"
             elif not valid:
@@ -422,7 +422,7 @@ def measure_drive(vision, link, layout, max_age, stream_reserve, *, check_obstac
                 visual_detail = ""
             details = [visual_detail] if visual_detail else []
             if link_problem:
-                details.append(f"底盘连接异常 · {link_problem}。重新打开菜单 11 可重连。")
+                details.append(f"底盘连接异常 · {link_problem}。重新打开运动标定可重连。")
             elif not link.ready and (waiting is None or waiting[0] != "Waiting for Bluetooth"):
                 details.append("等待底盘蓝牙握手。")
             if waiting is not None and not visual_detail and not link_problem:

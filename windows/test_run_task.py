@@ -113,8 +113,59 @@ class HoldVisionTest(unittest.TestCase):
         self.assertIs(frame, invalid_frame)
         self.assertEqual(label, "tag lost")
 
+    def test_worker_reports_processing_failures_and_publishes_later_frames(self):
+        image = np.zeros((8, 8, 3), np.uint8)
+        normal = Mock()
+        normal.to_ndarray.return_value = image
+        corrupt = Mock()
+        corrupt.to_ndarray.side_effect = ValueError("invalid video frame")
+        frames = iter(((normal, 1., 1), (corrupt, 1.1, 2), (normal, 1.4, 3), (normal, 1.5, 4)))
+        published = []
+        camera = SimpleNamespace(latest=Mock())
+        worker = VisionWorker(camera, None, 0, clock=lambda: 1.5)
+
+        def get_frame():
+            published.append((worker.latest, worker.display_latest, worker.rejected_label))
+            frame = next(frames)
+            if frame[2] == 4:
+                worker.stop.set()
+            return frame
+
+        camera.latest.get.side_effect = get_frame
+        worker.stop.wait = Mock()
+        first, last = self.scene(1., True), self.scene(1.5, True)
+        with patch("run_task.observe", side_effect=[
+            (first, image, "vision ready"), cv2.error("malformed image"), (last, image, "vision ready"),
+        ]) as observe_frame:
+            worker.run()
+
+        held, rejected, detail = published[2]
+        self.assertEqual(held[0], first)
+        self.assertEqual(rejected[0]["stamp"], 1.1)
+        self.assertFalse(rejected[0]["valid"])
+        self.assertIn("invalid video frame", detail)
+        self.assertIs(rejected[1], image)
+        latest, rejected, detail = published[3]
+        self.assertIs(latest, rejected)
+        self.assertEqual(latest[0]["stamp"], 1.4)
+        self.assertFalse(latest[0]["valid"])
+        self.assertIn("malformed image", detail)
+        self.assertIs(observe_frame.call_args.kwargs["previous_scene"], first)
+        self.assertIs(worker.latest[0], last)
+        self.assertIsNone(worker.rejected_label)
+        self.assertIsNone(worker.error)
+
 
 class TaskSceneTest(unittest.TestCase):
+    def test_direct_clusters_entry_survives_initial_side_selection(self):
+        self.run_with_pwm_target(short=False, start_stage='clusters')
+        self.assertGreaterEqual(self.policy_cls.call_count, 2)
+        self.assertTrue(all(call.kwargs['start_stage'] == 'clusters'
+                            for call in self.policy_cls.call_args_list))
+        args = build_parser().parse_args(['--start-stage', 'clusters'])
+        policy = SweepPolicy(start_stage=args.start_stage)
+        self.assertEqual(policy.stage, 'clusters')
+
     def setUp(self):
         self.calib = FieldCalibration(
             np.float32([[20, 20], [980, 20], [980, 980], [20, 980]]),
@@ -187,6 +238,36 @@ class TaskSceneTest(unittest.TestCase):
         self.assertFalse(paused["valid"])
         self.assertIn("seam missing", reason)
         self.assertEqual(paused_preview.shape, marked.shape)
+
+    def test_calibrated_seam_can_be_used_at_startup_and_after_long_occlusion(self):
+        self.calib.seam_px = 491.5
+        self.image[452:572, 20:980] = (100, 100, 100)
+        scene, _, reason = observe(self.image, self.calib, 4.)
+        self.assertTrue(scene["valid"], reason)
+        self.assertEqual(scene["seam_source"], "calibration")
+        self.assertEqual(scene["seam_px"], 491.5)
+        tag = self.image[740:800, 460:520].copy()
+        self.image[740:800, 460:520] = (230, 50, 30)
+        self.image[740:800, 475:535] = tag
+        later, _, reason = observe(self.image, self.calib, 9., previous_scene=scene)
+        self.assertTrue(later["valid"], reason)
+        self.assertEqual(later["seam_source"], "calibration")
+        self.assertGreater(later["robot"][0], scene["robot"][0])
+        self.image[740:800, 475:535] = (230, 50, 30)
+        invalid, _, reason = observe(self.image, self.calib, 10., previous_scene=later)
+        self.assertFalse(invalid["valid"])
+        self.assertIn("no_marker", reason)
+
+    def test_calibrated_seam_requires_matching_colours_and_yields_to_live_measurement(self):
+        self.calib.seam_px = 480.
+        scene, _, reason = observe(self.image, self.calib, 4.)
+        self.assertTrue(scene["valid"], reason)
+        self.assertNotIn("seam_source", scene)
+        self.assertAlmostEqual(scene["seam_px"], 491.5, delta=1.)
+        self.image[512:980, 20:980] = (10, 230, 240)
+        invalid, _, reason = observe(self.image, self.calib, 5., previous_scene=scene)
+        self.assertFalse(invalid["valid"])
+        self.assertIn("seam missing", reason)
 
     def test_fit_reports_the_opponent_wall_for_either_home_side(self):
         fitted = np.float32([[0, 8], [960, 16], [960, 930], [0, 944]])
@@ -822,12 +903,28 @@ class TaskSceneTest(unittest.TestCase):
         self.assertLess(SHORT_REUSE_AGE_S, MAX_AGE)
         self.assertGreater(SHORT_REUSE_AGE_S, 0.)
 
-    def test_task_stops_on_a_partial_frame_and_requires_space_to_resume(self):
+    def test_one_missing_frame_keeps_the_task_running_on_the_last_accepted_pose(self):
+        policy = Mock(valid=True, phase="wall_push", reason="", route=None, short_motion=False,
+                      stage="wall")
+        with patch("run_task.print"):
+            link = self.run_with_pwm_target(short=False, vision_loss_s=.03, policy=policy, run_for=1.22)
+        link.stop.assert_not_called()
+        policy.drop_route.assert_not_called()
+        self.assertTrue(all(call.args[0]["valid"] for call in policy.update.call_args_list))
+        leases = [call.kwargs["valid_until"] for call in link.stream.call_args_list]
+        self.assertGreaterEqual(len(leases), 3)
+        self.assertAlmostEqual(leases[1], leases[0])
+        self.assertGreater(leases[2], leases[1])
+
+    def test_task_stops_when_no_fresh_pose_remains_and_can_resume_with_space(self):
         with patch("run_task.print") as report:
-            link = self.run_with_pwm_target(short=False, transient_loss=True)
+            link = self.run_with_pwm_target(short=False, vision_loss_s=.45)
         actions = [event for event in link.method_calls if event[0] in ("stop", "stream")]
-        self.assertEqual([event[0] for event in actions], ["stream", "stop", "stream"])
-        self.assertAlmostEqual(actions[-1].kwargs["valid_until"], 1.24 + MAX_AGE)
+        self.assertEqual(actions[0][0], "stream")
+        self.assertEqual(actions[-1][0], "stream")
+        first_pause = next(i for i, event in enumerate(actions) if event[0] == "stop" and not event.kwargs)
+        self.assertTrue(all(event.kwargs["valid_until"] <= 1.09 + MAX_AGE + 1e-9
+                            for event in actions[:first_pause] if event[0] == "stream"))
         messages = [event.args[0] for event in report.call_args_list]
         loss = [message for message in messages if "任务已暂停并请求停车" in message]
         self.assertEqual(len(loss), 1)
@@ -842,13 +939,15 @@ class TaskSceneTest(unittest.TestCase):
                       stage="clusters")
         policy.step.return_value = (67, 3, -4)
         with patch("run_task.print") as report:
-            link = self.run_with_pwm_target(short=False, transient_loss=True, policy=policy,
-                                            auto_resume=True)
+            link = self.run_with_pwm_target(short=False, vision_loss_s=.45, policy=policy,
+                                            auto_resume=True, vision_frame_error="ValueError: invalid video frame")
         messages = [event.args[0] for event in report.call_args_list]
         resumed = [message for message in messages if "自动恢复（第 1/" in message]
         self.assertEqual(len(resumed), 1)
         self.assertIn("clusters", resumed[0])
         self.assertIn("原计时继续", resumed[0])
+        self.assertTrue(any("任务已暂停并请求停车" in message and "当前帧处理失败" in message
+                            and "invalid video frame" in message for message in messages))
         # 自动恢复后车必须真的又发出指令，不能只是把状态标成运行。
         actions = [event for event in link.method_calls if event[0] == "stream"]
         self.assertGreaterEqual(len(actions), 2)
@@ -859,8 +958,7 @@ class TaskSceneTest(unittest.TestCase):
                       stage="wall")
         policy.step.return_value = (67, 3, -4)
         with patch("run_task.print") as report:
-            self.run_with_pwm_target(short=False, transient_loss=True, policy=policy,
-                                     flapping=True)
+            self.run_with_pwm_target(short=False, policy=policy, flapping=True)
         messages = [event.args[0] for event in report.call_args_list]
         resumes = [message for message in messages if "自动恢复（第" in message]
         self.assertEqual(len(resumes), AUTO_RETRIES)
@@ -892,7 +990,7 @@ class TaskSceneTest(unittest.TestCase):
                       stage="wall")
         policy.step.return_value = (67, 3, -4)
         with patch("run_task.print"):
-            self.run_with_pwm_target(short=False, transient_loss=True, policy=policy)
+            self.run_with_pwm_target(short=False, vision_loss_s=.45, policy=policy)
         # 初始一次 + 首次选定己方半区一次 = 2；暂停若重建策略会变成 3。
         self.assertEqual(self.policy_cls.call_count, 2)
         self.assertEqual(policy.drop_route.call_count, 1)
@@ -904,7 +1002,7 @@ class TaskSceneTest(unittest.TestCase):
         policy = Mock(valid=True, phase="wall_push", reason="", route=None, short_motion=False,
                       stage="wall")
         policy.step.return_value = (67, 3, -4)
-        self.run_with_pwm_target(short=False, transient_loss=True, policy=policy, diagnostics=diag)
+        self.run_with_pwm_target(short=False, vision_loss_s=.45, policy=policy, diagnostics=diag)
         states = [call.args[1] for call in diag.add.call_args_list
                   if isinstance(call.args[1], str) and call.args[1].startswith("状态 ")]
         self.assertIn("状态 ready", states)
@@ -998,10 +1096,12 @@ class TaskSceneTest(unittest.TestCase):
         # 只在 2.0 s 处跳一帧。
         with patch("run_task.print") as report:
             link = self.run_with_pwm_target(short=False, policy=policy, diagnostics=diag,
-                                            run_for=4.0, pose_jumps=(2.0,))
+                                            run_for=4.0, pose_jumps=(2.0,), frame_holds=(2.03, 2.06))
         states = [call.args[1] for call in diag.add.call_args_list
                   if isinstance(call.args[1], str) and call.args[1].startswith("状态 ")]
         self.assertNotIn("状态 paused", states)
+        link.stop.assert_not_called()
+        self.assertTrue(all(call.args[0]["robot"][1] == -.2 for call in policy.update.call_args_list))
         self.assertGreater(len([c for c in link.method_calls if c[0] == "stream"]), 5)
 
     def test_two_consecutive_jumpy_frames_do_pause(self):
@@ -1050,7 +1150,7 @@ class TaskSceneTest(unittest.TestCase):
                       stage="wall")
         policy.step.return_value = (67, 3, -4)
         with patch("run_task.print") as report:
-            self.run_with_pwm_target(short=False, transient_loss=True, policy=policy,
+            self.run_with_pwm_target(short=False, vision_loss_s=.45, policy=policy,
                                      auto_resume=True, run_for=95.0)
         messages = [event.args[0] for event in report.call_args_list]
         self.assertTrue(any("本次为第 1 次暂停" in message for message in messages))
@@ -1077,15 +1177,16 @@ class TaskSceneTest(unittest.TestCase):
                       stage="wall")
         policy.step.return_value = (67, 3, -4)
         with patch("run_task.print") as report:
-            self.run_with_pwm_target(short=False, transient_loss=True, policy=policy)
+            self.run_with_pwm_target(short=False, vision_loss_s=.45, policy=policy)
         messages = [event.args[0] for event in report.call_args_list]
         self.assertTrue(any("手动恢复" in message and "累计暂停" in message
                             for message in messages))
 
-    def run_with_pwm_target(self, *, short, transient_loss=False, policy=None,
+    def run_with_pwm_target(self, *, short, vision_loss_s=0., policy=None, vision_frame_error=None,
                             auto_resume=False, flapping=False, links=None, link_drop_at=None,
                             diagnostics=None, run_for=None, link_override=None, blind_from=None,
-                            duration=90.0, pose_jumps=(), robot_pose=(0., -.2, 0.)):
+                            duration=90.0, pose_jumps=(), frame_holds=(),
+                            robot_pose=(0., -.2, 0.), start_stage='opening'):
         clock = Mock(return_value=1.0)
         frame = np.zeros((32, 32, 3), np.uint8)
         scene = dict(valid=True, robot=robot_pose, stamp=clock.return_value,
@@ -1124,8 +1225,8 @@ class TaskSceneTest(unittest.TestCase):
         elif flapping:
             # 先按空格发车，之后掉帧 → 恢复 → 再掉帧循环，始终不给再按空格的机会。
             keys = iter((-1, -1, ord(" ")) + (-1,) * 900 + (27,))
-        elif transient_loss:
-            keys = iter((-1, -1, ord(" "), -1, -1, -1, -1, ord(" "), 27))
+        elif vision_loss_s:
+            keys = iter((-1, -1, ord(" ")) + (-1,) * (round(vision_loss_s / .03) + 4) + (ord(" "), 27))
         else:
             keys = iter((-1, -1, ord(" "), -1, -1, 27) if short else (-1, -1, ord(" "), 27))
 
@@ -1143,9 +1244,15 @@ class TaskSceneTest(unittest.TestCase):
                                           "robot": None, "red_count": 2}, frame,
                                          f"ID {TAG_ID}: no_marker")
                 return next(keys)
-            if transient_loss and 1.11 < clock.return_value < 1.14:
-                vision.display_latest = ({**scene, "stamp": clock.return_value, "valid": False,
-                                          "robot": None, "red_count": 2}, frame, f"ID {TAG_ID}: no_marker")
+            if any(abs(clock.return_value - at) < .015 for at in frame_holds):
+                return next(keys)
+            if 1.11 < clock.return_value < 1.11 + vision_loss_s:
+                failed_scene = {**scene, "stamp": clock.return_value, "valid": False,
+                                "robot": None, "red_count": 2}
+                if vision_frame_error:
+                    failed_scene["vision_frame_error"] = vision_frame_error
+                label = "vision frame failed" if vision_frame_error else f"ID {TAG_ID}: no_marker"
+                vision.display_latest = failed_scene, frame, label
             elif flapping:
                 # 1.5 s 前保持有效让车正常发车；之后按「坏 0.4 s / 好 1.0 s」循环：
                 # 好帧够长能触发自动恢复（0.5 s 沉降），但撑不到 3 s 的清零门槛，
@@ -1173,7 +1280,7 @@ class TaskSceneTest(unittest.TestCase):
               patch.multiple(cv2, namedWindow=Mock(), resizeWindow=Mock(), imshow=Mock(),
                              getWindowProperty=Mock(return_value=1), waitKey=Mock(side_effect=read_key),
                              destroyAllWindows=Mock())):
-            self.assertEqual(run(SimpleNamespace(obstacles=True, duration=duration), calib,
+            self.assertEqual(run(SimpleNamespace(obstacles=True, duration=duration, start_stage=start_stage), calib,
                                  DriveConfig()), 0)
         self.assertTrue(chassis.call_args.kwargs["require_full_pwm"])
         self.last_diagnostics = diag

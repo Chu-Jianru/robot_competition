@@ -1,6 +1,6 @@
-"""菜单 13 遥控时打开的检测视频窗口：复用任务视觉，只显示画面，不控车。
+"""键盘遥控时打开的检测视频窗口：复用任务视觉，只显示画面，不控车。
 
-画面和菜单 10/12 相同：场地蓝黄分界线、车顶 tag 边框、红块轮廓与归属
+画面和自主任务及预览相同：场地蓝黄分界线、车顶 tag 边框、红块轮廓与归属
 （绿=己方、橙=对方）、策略跟踪到的蓝框障碍。检测在后台线程里跑，窗口只取
 最新一帧缩放后画出来；按键始终发给遥控窗口，视频窗口不接收键盘焦点。
 """
@@ -17,7 +17,7 @@ WAITING = "正在等待手机画面…"
 
 
 def compose_view(marked, scene, size=DISPLAY_PX):
-    """把任务视觉的校正图缩到窗口大小，并补画障碍框（与菜单 10/12 一致）。"""
+    """把任务视觉的校正图缩到窗口大小，并补画障碍框。"""
     import cv2
 
     display = cv2.resize(marked, (size, size), interpolation=cv2.INTER_AREA)
@@ -86,7 +86,7 @@ class RemoteView:
         """按任务入口的默认取流/检测参数启动相机和视觉线程。
 
         相机连接在后台重试，场地标定缺失时仍显示像素识别。`detect_obstacles` 为 None 时按 `detection_flags.json`
-        （菜单 14 的开关，当前关闭）。
+        （主菜单 7 的开关，当前关闭）。
         """
         import run_task
         from pathlib import Path
@@ -107,7 +107,7 @@ class RemoteView:
         facing = "auto" if options.rotate is None else f"{options.rotate}°"
         size = tuple(getattr(calib, "source_size", None) or ())
         print(f"检测窗口：相机朝向 {facing}，场地标定 {'×'.join(map(str, size)) or '未知'}"
-              f"，障碍检测{'开' if obstacles else '关'}（与菜单 10/11/12 相同）", flush=True)
+              f"，障碍检测{'开' if obstacles else '关'}", flush=True)
         vision = run_task.task_vision(options, calib, detect_obstacles=obstacles)
         try:
             vision.camera.start()
