@@ -1817,6 +1817,60 @@ class SweepStageTest(unittest.TestCase):
         # 最后一阶段反复失败时退一步再选，而不是 0.18 s 一次刷屏重试。
         self.assertAlmostEqual(policy.retry_at - 6.0, .8)
 
+    def test_deferred_blocks_resume_once_no_other_own_blocks_remain(self):
+        """暂留漏块只用于先清其余红块；只剩暂留块时不能永久卡在 guard。"""
+        policy = self.make('clusters')
+        policy.deferred_blocks = ((.10, -.20),)
+        # 同时还有另一块时，优先只规划非暂留块。
+        policy.update(scene((0., -.40, NORTH), [(.10, -.20), (-.25, -.20)], stamp=2.0))
+        targets = policy.route_targets()
+        self.assertEqual(len(targets), 1)
+        self.assertAlmostEqual(targets[0].x, -.25)
+
+        # 其余红块清完、只剩暂留块时，必须恢复清扫并清空 deferred_blocks。
+        policy.update(scene((0., -.40, NORTH), [(.10, -.20)], stamp=3.0))
+        policy.after_scene = 2.0
+        policy.retry_at = 2.5
+        self.assertEqual(len(policy.route_targets()), 1)
+        policy.raw_command(3.0)
+        self.assertEqual(policy.deferred_blocks, ())
+        self.assertNotEqual(policy.phase, 'guard')
+        self.assertIsNotNone(policy.job_started)
+        self.assertIsNotNone(policy.planning_result)
+        self.assertIsNotNone(policy.planning_result[0])
+        policy.raw_command(3.05)
+        self.assertIsNotNone(policy.route)
+
+    def test_turn_pulse_duty_resets_across_finish_drop_recovery_and_leg_advance(self):
+        """残留的 turn_pulse_duty 不能跨路线或跨段污染下一段运动。"""
+        policy = self.make('opening')
+        policy.turn_pulse_duty = (0, 0, MIN_WHEEL_PWM)
+        policy.finish(2.0, '中止', failed=True)
+        self.assertEqual(policy.turn_pulse_duty, ZERO)
+
+        policy.turn_pulse_duty = (0, 0, MIN_WHEEL_PWM)
+        policy.drop_route(2.5)
+        self.assertEqual(policy.turn_pulse_duty, ZERO)
+
+        # 路线推进到下一段时也必须清掉旧 turn_pulse_duty，不能把新段误锁进 _turn 等待态。
+        policy = SweepPolicy(start_stage='clusters')
+        policy.route = Route(
+            (Leg((0., .12), 0., 'transit'), Leg((.44, .12), 0., 'push')),
+            ('row',), 1, (), 1.,
+        )
+        policy.update(scene((0., .12, -0.50), [(.24, .12)], stamp=1.4))
+        policy.progress_pose, policy.progress_time = policy.pose, 1.4
+        policy.turn_pulse_duty = (0, 0, MIN_WHEEL_PWM)
+        self.assertEqual(policy.raw_command(1.4), ZERO)
+        self.assertEqual(policy.leg_index, 1)
+        self.assertEqual(policy.turn_pulse_duty, ZERO)
+        self.assertIsNone(policy.turn_pulse_until)
+
+        # start_recovery 同样必须清零 turn_pulse_duty。
+        policy.turn_pulse_duty = (0, 0, MIN_WHEEL_PWM)
+        policy.start_recovery(2.0)
+        self.assertEqual(policy.turn_pulse_duty, ZERO)
+
 
 if __name__ == '__main__':
     unittest.main()

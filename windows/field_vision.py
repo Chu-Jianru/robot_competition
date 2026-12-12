@@ -40,7 +40,7 @@ def find_seam(blue, yellow):
     run = max(3, round(height * .008)) | 1
     kernel = np.ones(run, dtype=np.int16)
     for x in np.linspace(.08, .92, 9) * width:
-        half = width // 30
+        half = max(1, width // 30)
         band = slice(int(x) - half, int(x) + half)
         b = (blue[:, band] > 0).mean(axis=1)
         y = (yellow[:, band] > 0).mean(axis=1)
@@ -223,15 +223,15 @@ def _pair_corners(
     src = []
     dst = []
     used = set()
-    for sx in (1.0, -1.0):
-        for sy in (1.0, -1.0):
-            score = sx * proj_x + sy * proj_y
-            idx = int(np.argmax(score))
-            if idx in used:
-                return None
-            used.add(idx)
-            src.append(corners[idx])
-            dst.append((sx * half, sy * half))
+    # 按顺时针绕场地一周输出四角，避免自交领结序导致 fillConvexPoly/polylines 缺块。
+    for sx, sy in ((1.0, 1.0), (1.0, -1.0), (-1.0, -1.0), (-1.0, 1.0)):
+        score = sx * proj_x + sy * proj_y
+        idx = int(np.argmax(score))
+        if idx in used:
+            return None
+        used.add(idx)
+        src.append(corners[idx])
+        dst.append((sx * half, sy * half))
     return np.float32(src), np.float32(dst)
 
 
@@ -354,7 +354,7 @@ def _on_blue(blue: np.ndarray, yellow: np.ndarray, px: float, py: float) -> bool
     ring = (xx - x) ** 2 + (yy - y) ** 2 >= 6 ** 2
     blue_count = int(patch_b[ring].sum() / 255) if ring.shape == patch_b.shape else int((patch_b > 0).sum())
     yellow_count = int(patch_y[ring].sum() / 255) if ring.shape == patch_y.shape else int((patch_y > 0).sum())
-    return blue_count >= yellow_count
+    return blue_count > yellow_count
 
 
 class FieldLock:
@@ -501,7 +501,7 @@ def _component_slice(bounds, padding, shape):
             slice(max(0, x - padding), min(shape[1], x + width + padding)))
 
 
-def _remove_floor_glare(hsv, unknown, seam_px, kernel):
+def _remove_floor_glare(hsv, unknown, seam_px, kernel, *, radius_px=None):
     """Remove floor-coloured halos while retaining solid, neutral regions."""
     highlight = (_mask(hsv, (0, 0, 245), (180, 30, 255)) != 0) & (unknown != 0)
     if not highlight.any():
@@ -510,7 +510,8 @@ def _remove_floor_glare(hsv, unknown, seam_px, kernel):
     count, labels, stats, _ = cv2.connectedComponentsWithStats(unknown)
     area = stats[:, cv2.CC_STAT_AREA]
     highlight_pixels = np.bincount(labels[highlight], minlength=count)
-    radius_px = 10 * min(hsv.shape[:2]) / 1200
+    if radius_px is None:
+        radius_px = 10 * min(hsv.shape[:2]) / 1200
     remaining = unknown
     for label in np.flatnonzero((highlight_pixels >= .04 * area) & (highlight_pixels >= 15)):
         roi = _component_slice(stats[label], kernel.shape[0] // 2, unknown.shape)
@@ -634,11 +635,13 @@ def _obstacles(hsv, homography, field_src, bias: float, robot_xy, *,
     other = cv2.morphologyEx(other, cv2.MORPH_OPEN, kernel)
     dark_core = None
     if floor_seam_px is not None:
-        other = _remove_floor_glare(hsv, other, floor_seam_px, kernel)
+        m_per_px = max(1e-9, float(np.hypot(homography[0, 0], homography[1, 0]))
+                       / max(1e-9, abs(float(homography[2, 2]))))
+        other = _remove_floor_glare(hsv, other, floor_seam_px, kernel, radius_px=.010 / m_per_px)
         # On the rectified field, a car has solid dark structure outside the
         # own-car mask. Glare, even where it crosses the seam or touches a
         # red block, rarely contains a dark patch 20 mm across.
-        diameter = 2 * round(.010 / homography[0, 0]) + 1
+        diameter = max(1, 2 * round(.010 / m_per_px) + 1)
         core_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (diameter, diameter))
         dark = cv2.bitwise_and(other, cv2.inRange(hsv, (0, 0, 0), (180, 255, 144)))
         dark_core = cv2.erode(dark, core_kernel, borderType=cv2.BORDER_CONSTANT, borderValue=0)

@@ -95,6 +95,25 @@ def wheel_pwm(forward, left, ccw):
             forward + left - ccw, forward - left + ccw)
 
 
+def channel_pwm(forward, left, ccw, layout=DEFAULT_LAYOUT):
+    """PWM after channel remapping, in firmware A/B/C/D channel order."""
+    parts = str(layout).strip().split()
+    order = parts[0].upper() if parts else ""
+    signs = tuple(int(part) for part in parts[1:5]) if len(parts) >= 5 else (1, 1, 1, 1)
+    if sorted(order) != ["A", "B", "C", "D"] or len(signs) != 4 or any(s not in (-1, 1) for s in signs):
+        raise ValueError(f"无效的轮位配置: {layout!r}")
+    wheels = wheel_pwm(forward, left, ccw)
+    peak = max(100, *(abs(wheel) for wheel in wheels))
+    output = [0, 0, 0, 0]
+    for wheel, channel, sign in zip(wheels, order, signs):
+        if peak > 100:
+            scaled = int((wheel * 100 + (peak // 2 if wheel >= 0 else -(peak // 2))) / peak)
+        else:
+            scaled = wheel
+        output["ABCD".index(channel)] = scaled * sign
+    return tuple(output)
+
+
 class ChassisError(RuntimeError):
     """链路无法确认身份、失去应答或握手超时。"""
 
@@ -162,12 +181,13 @@ class ChassisLink:
         self._speed_info = None
         self._encoder_sample = None
         self._stream_reply_by = None
-        self._stream_written = None
+        self._stream_written = deque()
         self._stream_confirmed = None
         self._stream_target = None    # 最近一次真正写出去的混控目标，用于去重
         self.watchdog_stops = []      # 固件看门狗停车的时刻，用于判断是否频繁
         self.rearm_count = 0          # 原地重握手次数（不关端口）
         self._rearming = False        # 正在原地重握手；保持 ready，不算链路故障
+        self._expect_revoke_boot = False
         self._stream_renewal = None
         self._pending = None          # 待发命令文本
         self._send_by = None
@@ -235,8 +255,11 @@ class ChassisLink:
     def stream_outputs(self):
         """Targets that may still be applied while an update is in transit."""
         with self._lock:
-            return tuple(dict.fromkeys(command for command in
-                                       (self._stream_confirmed, self._stream_written) if command))
+            outputs = []
+            if self._stream_confirmed:
+                outputs.append(self._stream_confirmed)
+            outputs.extend(self._stream_written)
+            return tuple(dict.fromkeys(outputs))
 
     @property
     def speed_info(self):
@@ -463,6 +486,7 @@ class ChassisLink:
             self._pulse_sent_at = 0.0
             # 先按“已开始”占位，避免同一帧重复入队；收到 STOPPED 后解除。
             self._running = True
+            self._parked_confirmed = False
             self._next_ok = now + ms / 1000.0 + self.cooldown_s
             return True
 
@@ -485,6 +509,7 @@ class ChassisLink:
             self._pulse_ms = 0
             self._pulse_sent_at = 0.0
             self._running = self._holding = True
+            self._parked_confirmed = False
             return True
 
     def manual(self, forward, left, ccw):
@@ -505,6 +530,8 @@ class ChassisLink:
             now = self.clock()
             self._pending = f"{MANUAL_PREFIX}{forward} {left} {ccw}"
             self._running = self._manual_active = any(axes)
+            if self._manual_active:
+                self._parked_confirmed = False
             self._send_by = now + .15 if self._manual_active else None
             return True
 
@@ -550,6 +577,10 @@ class ChassisLink:
             command = f"{self._stream_prefix}{forward} {left} {ccw}"
             renewal = self._stream_renewal
             if self._stream_target == axes and renewal is not None:
+                # 若此前有不同目标仍在 _pending 中尚未写出，切回原目标时必须撤销，
+                # 否则串口线程随后会把已被覆盖的旧目标发出去。
+                if self._pending is not None and self._pending != command:
+                    self._pending = None
                 # 目标没变：只把「允许续期的截止时刻」往后推，不再排一条重复指令。
                 #
                 # 这条去重**不能只在续期链排好时才生效**。画面延迟一大（实测
@@ -595,7 +626,10 @@ class ChassisLink:
             # 必须要求 `_parked_confirmed`（收到过 STOPPED 回执），而不是仅凭
             # 「没有待发指令」推断——刚连接、刚握手时也满足后者，那时必须
             # 允许发一次 STOP 来确认底盘状态。
-            if dedupe and self._parked_confirmed and not self._running:
+            # 必须确认没有待发指令和续期链：若主线程刚调用 stream() 入队但串口线程
+            # 尚未写出，_running 仍为 False，此时绝不能省略 STOP，否则待发指令会被写出。
+            if (dedupe and self._parked_confirmed and not self._running
+                    and self._pending is None and self._stream_renewal is None):
                 return
             command = "STOP HOLD" if release and self._holding and self._supports_hold_release else "STOP"
             self._queue_stop(self.clock(), command)
@@ -605,7 +639,8 @@ class ChassisLink:
         self._stream_renewal = None
         # STOP supersedes the stream acknowledgement deadline.
         self._stream_reply_by = None
-        self._stream_written = self._stream_confirmed = None
+        self._stream_written.clear()
+        self._stream_confirmed = None
         self._pending = command
         self._send_by = None
         self._pulse_ms = 0
@@ -703,7 +738,8 @@ class ChassisLink:
                 self._hold_awaiting_reply = False
                 self._manual_active = False
                 self._stream_reply_by = None
-                self._stream_written = self._stream_confirmed = None
+                self._stream_written.clear()
+                self._stream_confirmed = None
                 self._stream_renewal = None
                 device = self._device
                 self._device = None
@@ -826,8 +862,9 @@ class ChassisLink:
                         self._running = True
                         # 车又开始动了：停车确认失效，下次 HOLD 必须真的发 STOP。
                         self._parked_confirmed = False
-                        self._stream_written = tuple(map(int, pending.split()[1:]))
-                        self._stream_target = self._stream_written
+                        target = tuple(map(int, pending.split()[1:]))
+                        self._stream_written.append(target)
+                        self._stream_target = target
                         self._stream_reply_by = now + lease_ms / 1000
                         if self._renew_stream:
                             # 续期链**总要排**，否则目标不变时没人续期，固件会在
@@ -946,10 +983,14 @@ class ChassisLink:
             self._stop_command = None
             self._stream_renewal = None
             self._stream_reply_by = None
-            self._stream_written = self._stream_confirmed = None
+            self._stream_written.clear()
+            self._stream_confirmed = None
             self._stream_target = None
             self._hold_restart_at = None
             self._rearming = True          # 保持 ready，只标记「正在重握手」
+            # 固件在 revokeControl() 中会紧跟 `STOPPED link_timeout` 发一行 `UNIFIED_BOOT`；
+            # 仅消化这一条伴随广播，避免把原地快速重握手打断成整套重启重连。
+            self._expect_revoke_boot = (reason == "STOPPED link_timeout")
             self.rearm_count += 1
             count = self.rearm_count
         self.stream_trace.append((now, f"rearm #{count}: {reason}"))
@@ -1013,15 +1054,25 @@ class ChassisLink:
             # 固件撤销控制权（断链、超时、断电重连）后会广播这条并切回 DRY_RUN，
             # 控制权同时清空。主机如果不重新握手，之后发出的 PING 不再续期 owner
             # 租约，固件 1.5 s 后再次 link_timeout，任务直接以“底盘链路失效”退出。
-            # 重新查询能力，随后申请控制权并确认轮位。
+            # 若刚因 `STOPPED link_timeout` 启动了 `_rearm()`，紧随其后的这条
+            # `UNIFIED_BOOT` 是 `revokeControl()` 的伴随广播而非硬件重启，跳过它以
+            # 完成原地 `MODE CHASSIS` 快速恢复；否则按真实重启重置状态并完整重握手。
             with self._lock:
+                if self._rearming and self._expect_revoke_boot:
+                    self._expect_revoke_boot = False
+                    return
                 self._ready = False
+                self._rearming = False
+                self._expect_revoke_boot = False
                 self._pending = None
                 self._send_by = None
                 self._stream_renewal = None
                 self._stream_reply_by = None
-                self._stream_written = self._stream_confirmed = None
+                self._stream_written.clear()
+                self._stream_confirmed = None
+                self._stream_target = None
                 self._caps_confirmed = False
+                self._caps_cache_used = False
                 self._supports_hold = self._supports_hold_release = self._supports_manual = False
                 self._supports_stream = False
                 self._pwm_stream_limit = 40
@@ -1029,6 +1080,7 @@ class ChassisLink:
                 self._holding = self._hold_awaiting_reply = False
                 self._manual_active = False
                 self._running = False
+                self._parked_confirmed = False
                 self._stop_sent_at = None
                 self._stop_command = None
             if phase != "CONNECT":
@@ -1102,6 +1154,7 @@ class ChassisLink:
                         self._next_ok = now + self.cooldown_s
                     self._ready = True
                     self._rearming = False
+                    self._expect_revoke_boot = False
                     self._handshake_mode_retried = False
                     caps = list(self._caps_lines)
                 # 握手真的走通了才落盘：残包或半路失败的会话不会污染缓存。
@@ -1123,10 +1176,10 @@ class ChassisLink:
                 if (self._stream_reply_by is not None and now >= self._stream_reply_by
                         and not self._stream_pipeline):
                     raise ChassisError("连续驱动应答超时，已放弃控制")
-                if self._stream_written is not None:
-                    self._stream_confirmed = self._stream_written
-                    self._stream_written = None
-                self._stream_reply_by = None
+                if self._stream_written:
+                    self._stream_confirmed = self._stream_written.popleft()
+                if not self._stream_written:
+                    self._stream_reply_by = None
         elif line.startswith("STOPPED"):
             release_ack = self._supports_hold_release and line == "STOPPED hold_release"
             # 固件自己的看门狗停车（`STOPPED stream_timeout` / `STOPPED link_timeout`）
@@ -1145,7 +1198,8 @@ class ChassisLink:
                     # 清掉租期状态，让下一条 stream() 重新下发（去重判据也要清）。
                     self._stream_renewal = None
                     self._stream_reply_by = None
-                    self._stream_written = self._stream_confirmed = None
+                    self._stream_written.clear()
+                    self._stream_confirmed = None
                     self._stream_target = None
                     self._running = False
                     self.watchdog_stops.append(now)
@@ -1169,7 +1223,8 @@ class ChassisLink:
                     self._stop_sent_at = None
                     self._stop_command = None
                     self._stream_reply_by = None
-                    self._stream_written = self._stream_confirmed = None
+                    self._stream_written.clear()
+                    self._stream_confirmed = None
                 self._stream_renewal = None
                 self._hold_restart_at = (now + HOLD_RELEASE_GUARD_S
                                          if released and self._pending != "STOP" else None)

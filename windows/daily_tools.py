@@ -254,7 +254,7 @@ def scrcpy_channels(serial, *, output=None):
 def scrcpy_server_running(serial, *, output=None):
     """True/False from the device process list; None when ps cannot answer."""
     output = output or adb_output
-    for args in (('ps', '-A'), ('ps',)):
+    for args in (('ps', '-Af'), ('ps', '-A'), ('ps',)):
         try:
             listing = output('-s', serial, 'shell', *args)
         except RuntimeError:

@@ -577,8 +577,13 @@ class SweepPolicy(CompetitionPolicy):
                 return [block for block in self.observed_blocks
                         if self.at_opening_edge(block, side, lane)]
             return [block for block in self.blocks if not block.own and block.y >= .025]
-        return [block for block in self.pending()
-                if all(math.dist((block.x, block.y), point) > .045 for point in self.deferred_blocks)]
+        pending = self.pending()
+        if not self.deferred_blocks:
+            return pending
+        active = [block for block in pending
+                  if all(math.dist((block.x, block.y), point) > .045 for point in self.deferred_blocks)]
+        # 暂留漏块只用于优先清掉其余红块；当己方只剩暂留块时必须恢复清扫，避免停死在 guard。
+        return active or pending
 
     @staticmethod
     def at_opening_edge(block, side, lane):
@@ -651,6 +656,10 @@ class SweepPolicy(CompetitionPolicy):
                 self.recover_until = now + WALL_PULSE_S
                 self.short_motion = self.wall_pulse = True
                 self.wall_probe = self.waypoint_progress = self.turn_progress = None
+                self.turn_pulse_until = None
+                self.turn_pulse_duty = ZERO
+                self.intake_yaw = None
+                self.opening_aligning = False
                 direction = '\u5de6\u8f6c' if duty[2] > 0 else '\u53f3\u8f6c' if duty[2] < 0 else '\u77ed\u9000'
                 self.event(now, f'\u8def\u7ebf\u8fdb\u5ea6\u505c\u6ede\uff0c{direction}\u8131\u56f0\uff08\u7b2c {self.recover_count}/{RECOVER_LIMIT} \u6b21\uff09')
                 return duty
@@ -1539,6 +1548,7 @@ class SweepPolicy(CompetitionPolicy):
         self.waypoint_progress = None
         self.turn_progress = None
         self.turn_pulse_until = None
+        self.turn_pulse_duty = ZERO
         self.opening_aligning = False
         self.intake_yaw = None
         self.unload_start = None
@@ -1611,6 +1621,7 @@ class SweepPolicy(CompetitionPolicy):
         self.waypoint_progress = None
         self.turn_progress = None
         self.turn_pulse_until = None
+        self.turn_pulse_duty = ZERO
         self.opening_aligning = False
         self.intake_yaw = None
         self.unload_start = None
@@ -2026,6 +2037,10 @@ class SweepPolicy(CompetitionPolicy):
                 self.leg_index = 0
                 self.waypoint_progress = None
                 self.turn_progress = None
+                self.turn_pulse_until = None
+                self.turn_pulse_duty = ZERO
+                self.intake_yaw = None
+                self.opening_aligning = False
                 self.progress_pose = self.pose
                 self.progress_time = now
                 self.recover_count, self.recover_until = 0, -math.inf
@@ -2038,6 +2053,12 @@ class SweepPolicy(CompetitionPolicy):
                 else:
                     self.event(now, f'{self.stage} 选定路线，预计居中覆盖 {self.route.count:g} 块')
             elif now >= self.retry_at and self.scene_time > self.after_scene:
+                if self.stage != 'opening' and self.deferred_blocks:
+                    pending = self.pending()
+                    if not pending or all(
+                            any(math.dist((block.x, block.y), point) <= .045 for point in self.deferred_blocks)
+                            for block in pending):
+                        self.deferred_blocks = ()
                 if self.complete:
                     self.phase = 'done'
                 elif self.route_targets() or (self.stage == 'opening' and self.carrying
@@ -2233,6 +2254,10 @@ class SweepPolicy(CompetitionPolicy):
             self.wall_probe = None
             self.waypoint_progress = None
             self.turn_progress = None
+            self.turn_pulse_until = None
+            self.turn_pulse_duty = ZERO
+            self.intake_yaw = None
+            self.opening_aligning = False
             unloading = self.unloading()
             if pushing:
                 self.route_misses = self.missed_group_blocks(leg)

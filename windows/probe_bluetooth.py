@@ -125,16 +125,19 @@ def main() -> int:
     if full_ok and cached_ok and heart_ok:
         print("  两条握手路径都通过，静止心跳稳定 → 蓝牙链路本身没坏。")
         print("  实车若仍频繁断连，重点不在 CAPS 突发，转查供电（发 CAPS 时掉压）与射频干扰。")
-    elif cached_ok and not full_ok:
+    elif cached_ok and not full_ok and used_cache:
         print("  只有跳过 CAPS 的握手成功 → 故障点就是 CAPS 这条 456 字节突发回包。")
         print("  缓存已生效，正常连接不会再撞它；固件侧拆包仍是根治手段。")
+    elif cached_ok and not full_ok:
+        print("  第一次完整 CAPS 失败、第二次完整 CAPS 成功（无缓存可跳过）→ 链路存在间歇性抖动。")
+        print("  若需验证缓存路径，待缓存写盘后再运行一次本探针。")
     elif full_ok and not cached_ok:
         print("  完整 CAPS 能过、缓存反而失败 → 缓存内容与实物不符，已被自动丢弃。")
         print("  请把上面的「缓存被拒」原文一起反馈。")
     else:
         print("  两条路径都失败 → 连接层就有问题，不是 CAPS 突发。")
         print("  按顺序查：供电（ESP32 电源灯是否常亮）→ Windows 配对是否还有效 → 端口号是否变了。")
-    if not used_cache and cached_ok:
+    if full_ok and not used_cache and cached_ok:
         print("  注：第二次握手没能用上缓存，说明缓存没写成功，检查 windows/chassis_caps.json 权限。")
     return 0 if (full_ok or cached_ok) else 1
 

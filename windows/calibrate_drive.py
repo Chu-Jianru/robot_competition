@@ -351,7 +351,7 @@ def measure_drive(vision, link, layout, max_age, stream_reserve, *, check_obstac
             if vision_problem:
                 vision_label = str(vision_problem)
             age = now - scene["stamp"] if scene is not None else math.inf
-            valid = (not vision_problem and scene is not None and scene["valid"] and 0 <= age < max_age
+            valid = (not vision_problem and scene is not None and scene["valid"] and -.02 <= age < max_age
                      and (display_snapshot is None or display_snapshot[0]["valid"]))
             if state != "waiting" and (link_problem or not link.ready):
                 link.stop()
@@ -445,12 +445,20 @@ def measure_drive(vision, link, layout, max_age, stream_reserve, *, check_obstac
             overlay = (index, label, tuple(blocking))
             if frame is not shown_frame or overlay != shown_overlay:
                 canvas = cv2.resize(frame, (650, 650))
-                for x, y, hx, hy in blocking:
-                    # Calibration vision uses the blue-side coordinate convention.
-                    y += scene["seam_bias"]
-                    scale = canvas.shape[0] / 1.2
-                    cv2.rectangle(canvas, (round((.6 + x - hx) * scale), round((.6 - y - hy) * scale)),
-                                  (round((.6 + x + hx) * scale), round((.6 - y + hy) * scale)), (255, 100, 0), 2)
+                if blocking:
+                    calib = getattr(vision, "calib", None)
+                    if calib is not None:
+                        canvas_metres = calib.field_mm / 1000 + 2 * calib.margin_mm / 1000
+                        scale = canvas.shape[0] / canvas_metres
+                        origin = calib.offset * canvas.shape[0] / calib.canvas_size
+                    else:
+                        scale = canvas.shape[0] / 1.2
+                        origin = 0.
+                    for x, y, hx, hy in blocking:
+                        # Calibration vision uses the blue-side coordinate convention.
+                        y += scene["seam_bias"]
+                        cv2.rectangle(canvas, (round(origin + (.6 + x - hx) * scale), round(origin + (.6 - y - hy) * scale)),
+                                      (round(origin + (.6 + x + hx) * scale), round(origin + (.6 - y + hy) * scale)), (255, 100, 0), 2)
                 cv2.rectangle(canvas, (0, 0), (650, 34), (15, 15, 15), -1)
                 cv2.putText(canvas, f"{index + 1}/{len(DIRECTIONS)}  {label}", (9, 23),
                             cv2.FONT_HERSHEY_SIMPLEX, .6, (255, 255, 255), 1)

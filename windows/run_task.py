@@ -21,7 +21,7 @@ from calibrated_blocks import detect_calibrated_blocks
 from block_tracks import BlockStabilizer
 from capture_hi import rotate
 from chassis_link import (ChassisLink, STREAM_MIN_MS, STREAM_SEND_MARGIN_S, SlipMonitor,
-                          bluetooth_ports, wheel_pwm)
+                          bluetooth_ports, channel_pwm, wheel_pwm)
 from daily_tools import saved_text
 from detection_flags import obstacles_enabled
 from field_view import FieldCalibration
@@ -672,7 +672,8 @@ def observe(image, calib, stamp, stats=None, detector=None, *, home_side="blue",
     if detect_obstacles:
         outline, outline_pad, own_region = None, 0, None
         if pose is not None:
-            outline = project_robot_outline(ROBOT_OUTLINE, pose, calib.mm_per_px, offset=off)
+            outline = project_robot_outline(ROBOT_OUTLINE, pose, calib.mm_per_px,
+                                            offset=off, tag_mm=tag_mm)
             pixels_per_mm = pose.side_mm / (tag_mm * calib.mm_per_px)
             outline_pad = math.ceil(OBSTACLE_OUTLINE_PAD_MM * pixels_per_mm)
             own_region = (tuple(map(round, np.asarray(pose.center_px) + off)),
@@ -723,13 +724,20 @@ def observe(image, calib, stamp, stats=None, detector=None, *, home_side="blue",
         dx, dy = np.max(np.abs(contour - [x, y]), axis=0) * metres
         radius = math.ceil(max(dx, dy) / metres + 10 / calib.mm_per_px)
         # `blue` / `yellow` 来自场地视图，取样要减回 offset。
+        # 贴墙红块受视差影响可能投影到场地外侧，但对应地面仍在最近边沿内侧，
+        # 将取样中心夹回场地范围内，避免越界产生负维度异常或空切片误判。
         xx, yy = round(float(x - off)), round(float(y - off))
-        x0, x1 = max(0, xx-radius), min(blue.shape[1], xx+radius+1)
-        y0, y1 = max(0, yy-radius), min(blue.shape[0], yy+radius+1)
-        around = np.ones((y1-y0, x1-x0), dtype=np.uint8)
-        cv2.fillPoly(around, [np.int32(contour - [x0 + off, y0 + off])], 0)
-        b = np.count_nonzero(blue[y0:y1, x0:x1] & around.astype(bool))
-        g = np.count_nonzero(yellow[y0:y1, x0:x1] & around.astype(bool))
+        sx = min(max(0, xx), blue.shape[1] - 1)
+        sy = min(max(0, yy), blue.shape[0] - 1)
+        x0, x1 = max(0, sx - radius), min(blue.shape[1], sx + radius + 1)
+        y0, y1 = max(0, sy - radius), min(blue.shape[0], sy + radius + 1)
+        if x1 > x0 and y1 > y0:
+            around = np.ones((y1 - y0, x1 - x0), dtype=np.uint8)
+            cv2.fillPoly(around, [np.int32(contour - [x0 + off, y0 + off])], 0)
+            b = np.count_nonzero(blue[y0:y1, x0:x1] & around.astype(bool))
+            g = np.count_nonzero(yellow[y0:y1, x0:x1] & around.astype(bool))
+        else:
+            b = g = 0
         if home_side is None:
             color = (0, 0, 255)
         else:
@@ -1049,14 +1057,20 @@ def make_recorder(target):
         if now - last_at[0] < .4 or written[0] >= RECORD_MAX_FRAMES:
             return
         last_at[0] = now
+        path = root / f"{index[0] + 1:05d}.jpg"
+        try:
+            if str(path).isascii():
+                if not cv2.imwrite(str(path), display, [cv2.IMWRITE_JPEG_QUALITY, 80]):
+                    return
+            else:
+                ok, encoded = cv2.imencode(".jpg", display, [cv2.IMWRITE_JPEG_QUALITY, 80])
+                if not ok:
+                    return
+                path.write_bytes(encoded.tobytes())
+        except (cv2.error, OSError):
+            return
         written[0] += 1
         index[0] += 1
-        path = root / f"{index[0]:05d}.jpg"
-        try:
-            if not cv2.imwrite(str(path), display, [cv2.IMWRITE_JPEG_QUALITY, 80]):
-                return
-        except cv2.error:
-            return
         route = getattr(policy, "route", None)
         meta.append({
             "frame": path.name,
@@ -1255,7 +1269,7 @@ def run(args, calib, drive):
                 link_problem = str(link.connection_timeout(link.connect_timeout_s))
             if link and link.ready:
                 link_connect_deadline = None
-                retry_at, retries = None, 0
+                retry_at, retries, retry_gap = None, 0, AUTO_RETRY_S
             snapshot = vision.display_latest
             scene, frame, label = snapshot if snapshot is not None else (None, waiting, "waiting for camera")
             snapshot_scene[0] = scene
@@ -1375,6 +1389,8 @@ def run(args, calib, drive):
                                     detail=f"原端口 {previous}：{link_problem}")
                 link.start()
                 link_connect_deadline = clock() + link.connect_timeout_s
+                link_problem = None
+                link_detail = "等待底盘握手。"
             if link_problem and link and retries >= AUTO_RETRIES:
                 link_detail = f"{link_detail}自动重连已用尽，按 R 继续。"
             if not valid:
@@ -1426,6 +1442,9 @@ def run(args, calib, drive):
             if not running:
                 slip_note, slip_output = '', None
             if started is not None and math.isfinite(duration) and now >= started + duration:
+                if paused and paused_at is not None:
+                    paused_total += now - paused_at
+                    paused_at = now
                 # 到点：显式进入 FINISHED，主动停车并有界等待回执，
                 # 不能只靠 finally 里 close() 写一句 STOP（链路已断时看不出是谁停的）。
                 set_state(TaskState.FINISHED, f"{duration:.0f} 秒到时", scene)
@@ -1457,11 +1476,13 @@ def run(args, calib, drive):
                     side = scene["home_side"].upper()
                     action = "SPACE resume" if paused else "SPACE start | B/Y change home"
                     label = f"{'READY' if link else 'PREVIEW'} | {side} home | {action}"
-                    set_state(TaskState.READY, "条件齐备，等空格", scene)
+                    if not paused:
+                        set_state(TaskState.READY, "条件齐备，等空格", scene)
                 elif link_problem:
                     retry_hint = "auto retry" if retries < AUTO_RETRIES and retry_at is not None else "R reconnect"
                     label = f"{chassis_wait_label(link.port, link_problem)} | {retry_hint}"
-                    set_state(TaskState.WAITING, f"底盘异常：{link_problem}", scene)
+                    if not paused:
+                        set_state(TaskState.WAITING, f"底盘异常：{link_problem}", scene)
                 elif valid:
                     if not usable:
                         label = "waiting for newer frames"
@@ -1471,9 +1492,11 @@ def run(args, calib, drive):
                         label = f"waiting for stable ID {TAG_ID}"
                     else:
                         label = chassis_wait_label(link.port, None) if link else "waiting to start"
-                    set_state(TaskState.WAITING, label, scene)
+                    if not paused:
+                        set_state(TaskState.WAITING, label, scene)
                 else:
-                    set_state(TaskState.WAITING, label or "等待画面", scene)
+                    if not paused:
+                        set_state(TaskState.WAITING, label or "等待画面", scene)
             else:
                 route = policy.route if getattr(policy, 'stage', None) == 'opening' else None
                 if route is not None:
@@ -1544,9 +1567,13 @@ def run(args, calib, drive):
                         except ValueError as error:
                             # 策略给出越界目标（非整数、超限、轮占空比不足）属于
                             # 本帧指令问题，降级为 HOLD 等下一帧重新规划；不能让它
-                            # 冒到顶层异常把整局结束。诊断日志保留原始指令和原因。
+                            # 冒到顶层异常把整局结束。若车仍在执行旧指令则同步停车。
                             accepted = False
                             motion_label = " | HOLD: invalid target"
+                            if active_outputs:
+                                link.stop(dedupe=True)
+                                queued_output = None
+                                queued_horizon = MOTION_HORIZON_S
                             diagnostics.add(after_plan, f"指令被拒绝 | {command} | {error}", scene)
                             print(f"指令被拒绝，本帧按住不发 | {command} | {error}", flush=True)
                         if accepted:
@@ -1565,11 +1592,11 @@ def run(args, calib, drive):
                     if isinstance(sample, tuple) and slip_since <= sample[0] <= after_plan and after_plan - sample[0] <= .25:
                         if sample[0] > slip_stamp:
                             slip_stamp, speeds = sample
-                            slip_note = slip.describe(slip.update(wheel_pwm(*active), speeds, now=now))
+                            slip_note = slip.describe(slip.update(channel_pwm(*active, link.layout), speeds, now=now))
                     else:
                         slip_note = ''
-                # 已发出指令或已清空待机，都属于计时中的任务。
-                if queued_output is not None or policy.stage == 'standby':
+                # 已发出指令、预览运行中或已清空待机，都属于计时中的任务。
+                if queued_output is not None or link is None or policy.stage == 'standby':
                     set_state(TaskState.RUNNING, f"{policy.stage}/{policy.phase}", scene)
                 elif state is TaskState.STARTING:
                     state_note = motion_label.strip(" |") or "等新帧递出指令"
@@ -1663,9 +1690,9 @@ def run(args, calib, drive):
                 # 与上面 policy.obstacles 的轴对齐框用同一个换算公式。
                 for ox, oy, half_long, half_short, angle in scene.get("obstacle_shapes", ()):
                     cx = origin + (.6 + direction * ox) * scale
-                    cy = origin + (.6 - direction * oy - scene["seam_bias"]) * scale
-                    # 画布 x 随 direction 翻转，角度要在同一坐标系里镜像。
-                    deg = -math.degrees(angle if direction > 0 else math.pi - angle)
+                    cy = origin + (.6 - direction * (oy + scene["seam_bias"])) * scale
+                    # `angle` 与显示画布同属未翻转的场地坐标系（180° 旋转不改变矩形轴线方向）。
+                    deg = -math.degrees(angle)
                     # `cv2.boxPoints` 的第一个尺寸沿 angle 方向，`angle` 是长边方向，
                     # 所以长边放第一分量。放反会让宽高互换，框缩成一半且方向偏 90°。
                     box = cv2.boxPoints(((cx, cy),
@@ -1699,13 +1726,17 @@ def run(args, calib, drive):
                 link.close()
                 previous = link.port
                 if len(candidates) > 1 and ("could not open port" in link_problem
-                                            or "串口还没打开完成" in link_problem):
+                                            or "串口还没打开完成" in link_problem
+                                            or "Write timeout" in link_problem
+                                            or "串口写入" in link_problem):
                     candidate_at += 1        # 手动重连同样换端口，不重开坏端口
                 link = make_link()
                 if link.port != previous:
                     print(f"手动重连改试 {link.port}（原端口 {previous}）", flush=True)
                 link.start()
                 link_connect_deadline = clock() + link.connect_timeout_s
+                link_problem = None
+                link_detail = "等待底盘握手。"
                 retry_at, retries, retry_gap = None, 0, AUTO_RETRY_S
             if started is None and key in (ord("b"), ord("B"), ord("y"), ord("Y")):
                 vision.home_side = "blue" if key in (ord("b"), ord("B")) else "yellow"

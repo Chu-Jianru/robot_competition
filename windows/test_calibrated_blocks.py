@@ -75,6 +75,25 @@ class CalibratedChecks(unittest.TestCase):
         self.assertEqual(len(blocks), 1)
         self.assertGreater(blocks[0]['center_px'][0], 640)
 
+    def test_wall_adjacent_multi_block_pile_is_split_instead_of_discarded(self):
+        # 紧贴北墙（y=42..62）的三连红块（宽 60 mm > 43 mm 单块上限），必须拆分而非整堆丢弃。
+        image = ground()
+        image[42:62, 300:360] = (15, 20, 170)
+        blocks = detect_calibrated_blocks(image, H)
+        self.assertGreaterEqual(len(blocks), 2)
+
+    def test_robot_tag_id_7_seeds_chassis_mask_even_without_green_pcb(self):
+        from tag_detector import TAG_ID
+
+        image = ground()
+        image[450:590, 450:630] = (220, 220, 220)
+        image[455:480, 455:475] = (10, 15, 160)   # 车上红轮，无绿色 PCB
+        image[500:520, 650:670] = (15, 20, 170)   # 车外地面真块
+        tag = {'id': TAG_ID, 'corners_px': np.float32([[510, 490], [560, 490], [560, 540], [510, 540]])}
+        blocks = detect_calibrated_blocks(image, H, tags=[tag])
+        self.assertEqual(len(blocks), 1)
+        self.assertGreater(blocks[0]['center_px'][0], 640)
+
     def test_tag_recovery_does_not_accept_wrong_id_or_uniform_scene(self):
         self.assertEqual(detect_photo_markers(np.full((480, 640, 3), 120, np.uint8)), [])
         tile = cv2.aruco.generateImageMarker(cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50), 1, 120)

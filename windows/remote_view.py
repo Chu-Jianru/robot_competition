@@ -28,9 +28,9 @@ def compose_view(marked, scene, size=DISPLAY_PX):
     bias = scene["seam_bias"]
     for x, y, half_x, half_y in scene.get("obstacles") or ():
         left = round((.6 + direction * x - half_x) * scale)
-        top = round((.6 - direction * y - bias - half_y) * scale)
+        top = round((.6 - direction * (y + bias) - half_y) * scale)
         right = round((.6 + direction * x + half_x) * scale)
-        bottom = round((.6 - direction * y - bias + half_y) * scale)
+        bottom = round((.6 - direction * (y + bias) + half_y) * scale)
         cv2.rectangle(display, (left, top), (right, bottom), (255, 100, 0), 2)
     return display
 

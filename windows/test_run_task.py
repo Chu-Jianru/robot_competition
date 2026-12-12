@@ -12,7 +12,7 @@ import cv2
 import numpy as np
 
 from chassis_link import (CHASSIS_CAPS, FULL_PWM_STREAM_CAPS, STREAM_CAPS, STREAM_SEND_MARGIN_S,
-                          ChassisLink, SlipMonitor)
+                          ChassisLink, SlipMonitor, channel_pwm)
 from calibrate_drive import (ObstacleGate, Pose, fit_gains, measure_drive, motion_fits, obstacles_near_car,
                              save_obstacle_images, stable_pose, trial_gain)
 from field_view import FieldCalibration
@@ -660,6 +660,27 @@ class TaskSceneTest(unittest.TestCase):
                     self.assertEqual(scene["red_count"], len(adjacent))
                     self.assertEqual([item[4] for item in scene["blocks"]], [True] * len(adjacent))
                     self.assertEqual(stats["wheel_dropped"], len(wheels))
+
+    def test_parallax_wall_block_beyond_sampling_radius_does_not_crash_and_keeps_ownership(self):
+        # 贴西墙视差块：中心落在场地外侧 35 px（仍在 BLOCK_EDGE_TOLERANCE_MM=80 mm 内，
+        # 但大于约 16 px 取样半径）。放宽 EDGE_BLEED_PX 模拟高视差块到达归属取样逻辑，
+        # 确认不会触发负维度 ValueError，且能正确依据最近内侧地面颜色判断归属。
+        inverse = np.linalg.inv(self.calib.homography())
+        home_box = np.float32([[-43, 692], [-27, 692], [-27, 708], [-43, 708]])
+        enemy_box = np.float32([[-43, 252], [-27, 252], [-27, 268], [-43, 268]])
+        detections = []
+        for box in (home_box, enemy_box):
+            raw = cv2.perspectiveTransform(box.reshape(1, 4, 2), inverse)[0]
+            detections.append(dict(center_px=raw.mean(axis=0), contour_px=raw))
+        detector = SimpleNamespace(detect=lambda _: detections)
+        with patch("run_task.EDGE_BLEED_PX", 64):
+            scene, _, reason = observe(self.image, self.calib, 4., detector=detector,
+                                       detect_obstacles=False)
+        self.assertTrue(scene["valid"], reason)
+        self.assertEqual(len(scene["blocks"]), 2)
+        by_y = sorted(scene["blocks"], key=lambda item: item[1])
+        self.assertTrue(by_y[0][4])
+        self.assertFalse(by_y[1][4])
 
     def test_opponent_red_wheel_is_filtered_but_nearby_ground_block_is_kept(self):
         self.image[265:350, 655:765] = (36, 40, 44)
@@ -1757,6 +1778,43 @@ class RecorderTest(unittest.TestCase):
                 record.close()
             self.assertEqual(write.call_count, RECORD_MAX_FRAMES)
 
+    def test_recorder_handles_unicode_paths_and_does_not_burn_cap_on_write_failure(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            unicode_dir = Path(tmp) / "中文录帧目录"
+            record = make_recorder(unicode_dir)
+            frame = np.zeros((16, 16, 3), np.uint8)
+            policy = SimpleNamespace(stage="wall", phase="wall_push", route=None,
+                                     carrying=False, carry_count=0, pose=(0., 0., 0.),
+                                     blocks=[], leg_index=0)
+            record(0.0, frame, {}, policy, "ok", "")
+            record.close()
+            self.assertTrue((unicode_dir / "00001.jpg").is_file())
+            index = json.loads((unicode_dir / "index.json").read_text(encoding="utf-8"))
+            self.assertEqual(len(index), 1)
+
+            cap_dir = Path(tmp) / "ascii_cap"
+            record = make_recorder(cap_dir)
+            with patch.object(cv2, "imwrite", side_effect=[False, True]):
+                record(0.0, frame, {}, policy, "ok", "")
+                record(0.5, frame, {}, policy, "ok", "")
+            record.close()
+            index = json.loads((cap_dir / "index.json").read_text(encoding="utf-8"))
+            self.assertEqual(len(index), 1)
+            self.assertEqual(index[0]["frame"], "00001.jpg")
+
+    def test_pair_corners_returns_non_self_intersecting_convex_quad(self):
+        from field_vision import _pair_corners
+
+        corners = np.float32([[10, 10], [110, 10], [110, 110], [10, 110]])
+        paired = _pair_corners(corners, np.float32([1., 0.]), np.float32([0., -1.]))
+        self.assertIsNotNone(paired)
+        src, _ = paired
+        mask = np.zeros((120, 120), np.uint8)
+        cv2.fillConvexPoly(mask, np.int32(src), 255)
+        # 100x100 正方形（含边约 10201 px）；若为领结自交序会只填约一半（~5100 px）。
+        self.assertGreater(int(np.count_nonzero(mask)), 9500)
+
 
 class WindowTitleTest(unittest.TestCase):
     def test_chassis_wait_label_distinguishes_port_protocol_and_no_reply(self):
@@ -1997,6 +2055,19 @@ class WheelSlipDiagnosticsTest(unittest.TestCase):
         for _ in range(6):
             status = monitor.update((68, 68, 68, 68), (5000, 5000, 5000, 5000))
         self.assertEqual(monitor.describe(status), "")
+
+    def test_cbda_layout_aligns_mixed_duties_with_firmware_channel_speeds(self):
+        # forward=80, ccw=15 -> 逻辑轮 (FL=65, FR=95, RL=65, RR=95)，
+        # 映射到 CBDA 通道为 (A=95, B=95, C=65, D=65)，与固件 TLM 顺序一致。
+        monitor = SlipMonitor()
+        duties = channel_pwm(80, 0, 15, "CBDA 1 1 1 1")
+        for _ in range(6):
+            status = monitor.update(duties, (5600, 5600, 3200, 3200), now=1.0)
+        self.assertEqual(monitor.describe(status), "")
+        # 当通道 C（左前，65%）被顶住掉速时，应准确报 C 而不是 A。
+        note = monitor.describe(monitor.update(duties, (5600, 5600, 400, 3200), now=2.0))
+        self.assertIn("C被顶住", note)
+        self.assertNotIn("A", note)
 
 
 if __name__ == "__main__":

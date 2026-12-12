@@ -154,6 +154,18 @@ class CameraChannelTest(unittest.TestCase):
         available, _calls, _text = self.check(forwards=[line], server=False, in_use=False)
         self.assertTrue(available)
 
+    def test_scrcpy_server_running_prefers_ps_af_for_full_cmdline(self):
+        seen = []
+
+        def fake_output(*args):
+            seen.append(args)
+            if args[-2:] == ("ps", "-Af"):
+                return "UID PID PPID CMD\nshell 123 1 app_process / com.genymobile.scrcpy.Server 3.0\n"
+            return "USER PID NAME\nshell 123 app_process\n"
+
+        self.assertTrue(daily_tools.scrcpy_server_running(self.SERIAL, output=fake_output))
+        self.assertEqual(seen[0][-2:], ("ps", "-Af"))
+
 
 class BluetoothProbeLaunchTest(unittest.TestCase):
     def test_probe_command_does_not_touch_the_camera(self):

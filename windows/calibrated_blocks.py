@@ -8,6 +8,7 @@ import cv2
 import numpy as np
 
 from field_vision import image_to_world
+from tag_detector import TAG_ID
 
 
 def robot_regions(view, tags, transform):
@@ -19,7 +20,7 @@ def robot_regions(view, tags, transform):
     seeds = [centers[i] for i in range(1, n) if 60 <= stats[i, 4] <= 5000
              and min(stats[i, 2:4]) >= 5 and 20 < centers[i, 0] < 1260 and 20 < centers[i, 1] < 1260]
     for tag in tags:
-        if tag['id'] == 0:
+        if tag['id'] in (TAG_ID, 0):
             seeds.append(image_to_world(transform, tag['corners_px']).mean(axis=0))
     # Green PCB identifies a body region even if the tag cannot be decoded.
     feature = ((hsv[:, :, 1] < 65) & (hsv[:, :, 2] > 100)) | (green > 0)
@@ -116,7 +117,9 @@ def detect_calibrated_blocks(image, homography, tags=(), stats=None):
             stats['seeds'] += len(seeds)
         # A broad flat distance ridge cannot reveal all touching cube seams.
         # Use a physical size estimate only when it supplies a missing seed.
-        estimated = 1 if wall else max(1, round(area/instance_area))
+        # 贴墙单块可能因透视略大，尺寸还在单块范围内时不强制拆分；
+        # 超过单块上限（43 mm）的贴墙堆仍需按面积估算拆分，否则后面会被整堆丢弃。
+        estimated = 1 if (wall and max(w, h) <= 43) else max(1, round(area/instance_area))
         target = max(len(seeds), estimated)
         target = min(target, max(1, round(area/140.)), 32)
         targets_total += target

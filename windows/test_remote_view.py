@@ -38,6 +38,17 @@ class ComposeViewTest(unittest.TestCase):
         # 黄区起跑时策略 x 取反：x=0.6-0.1，y=0.6+0.05。
         self.assertEqual(tuple(display[315, 240]), (255, 100, 0))
 
+    def test_yellow_side_applies_seam_bias_in_world_direction(self):
+        # 同一物理点在蓝方 (y=+0.05, bias=+0.04) 与黄方 (y=-0.05, bias=-0.04)
+        # 均对应画布 y = 0.6 - (0.05 + 0.04) = 0.51 m，绘制位置必须完全重合。
+        blue = compose_view(np.zeros((960, 960, 3), np.uint8),
+                            scene_of(obstacles=[(0.1, 0.05, 0.02, 0.02)],
+                                     home_side="blue", bias=0.04))
+        yellow = compose_view(np.zeros((960, 960, 3), np.uint8),
+                              scene_of(obstacles=[(-0.1, -0.05, 0.02, 0.02)],
+                                       home_side="yellow", bias=-0.04))
+        self.assertTrue(np.array_equal(blue, yellow))
+
     def test_invalid_or_missing_scene_is_still_shown(self):
         marked = np.zeros((960, 960, 3), np.uint8)
         for scene in (None, scene_of(valid=False)):

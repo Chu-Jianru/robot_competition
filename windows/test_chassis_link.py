@@ -21,7 +21,7 @@ from chassis_link import (CAPS_CACHE_TTL_S, CHASSIS_CAPS, FULL_PWM_STREAM_CAPS, 
                           HOLD_RELEASE_CAPS, MANUAL_CAPS, MODE_RETRY_S,
                           REARM_TIMEOUT_S, SPEED_STREAM_CAPS, STREAM_CAPS, STREAM_RENEW_INTERVAL_S,
                           WATCHDOG_STOP_LIMIT, WATCHDOG_WINDOW_S, ChassisError, ChassisLink,
-                          SlipMonitor, bluetooth_ports)  # noqa: E402
+                          SlipMonitor, bluetooth_ports, channel_pwm)  # noqa: E402
 
 
 class FakeFirmware:
@@ -267,6 +267,33 @@ class StreamTest(unittest.TestCase):
         self.assertFalse(self.link.rearming)
         self.assertFalse(any(line.startswith("MECANUM_STREAM ") for line in self.peer.sent))
 
+    def test_link_timeout_followed_by_unified_boot_keeps_rearm_intact(self):
+        """固件 revokeControl() 紧跟 STOPPED link_timeout 发 UNIFIED_BOOT，不得打断原地重握手。"""
+        self.link._stream_pipeline = self.link._renew_stream = True
+        who_before = self.peer.sent.count("WHO")
+        self.link._handle_line("STOPPED link_timeout", self.now)
+        self.link._handle_line("UNIFIED_BOOT 1 default=DRY_RUN outputs=STOPPED", self.now)
+        self.assertTrue(self.link.ready)
+        self.assertTrue(self.link.rearming)
+        self.assertEqual(self.link._phase, "MODE")
+        self.assertEqual(self.peer.sent.count("WHO"), who_before)
+        self.link._handle_line("MODE_OK CHASSIS STOPPED", self.now)
+        self.link._handle_line("LAYOUT CONFIGURED=1 ORDER=ADBC SIGNS=1,1,1,1 TYPE=X", self.now)
+        self.link._handle_line("STOPPED ALL", self.now)
+        self.assertTrue(self.link.ready)
+        self.assertFalse(self.link.rearming)
+
+    def test_genuine_unified_boot_during_rearm_clears_rearming_flag(self):
+        """真正断电重启发出的 UNIFIED_BOOT 必须清掉 _rearming，避免完整重握手误用 2.5 s 短超时。"""
+        self.link._stream_pipeline = self.link._renew_stream = True
+        self.link._handle_line("STOPPED stream_timeout", self.now)
+        self.assertTrue(self.link.rearming)
+        self.link._handle_line("UNIFIED_BOOT 1 default=DRY_RUN outputs=STOPPED", self.now)
+        self.assertFalse(self.link.ready)
+        self.assertFalse(self.link.rearming)
+        self.assertEqual(self.link._phase, "CONNECT")
+        self.assertEqual(self.peer.sent[-1], "WHO")
+
     def test_motion_writes_do_not_postpone_the_owner_heartbeat(self):
         self.link._stream_pipeline = self.link._renew_stream = True
         pings_before = self.peer.sent.count("PING")
@@ -304,6 +331,22 @@ class StreamTest(unittest.TestCase):
         self.link._service(self.now)
         self.assertEqual(self.peer.sent[-1], "MECANUM_STREAM 16 4 2 150")
         self.assertEqual(self.link.stream_outputs, ((20, 2, -4), (16, 4, 2)))
+        self.link._handle_line("STREAM_OK", self.now)
+        self.assertEqual(self.link.stream_outputs, ((16, 4, 2),))
+
+    def test_pipelined_stream_tracks_multiple_in_flight_targets_fifo(self):
+        """stream_pipeline=True 下连续在途两条指令时，回执必须按 FIFO 顺序配对。"""
+        self.link._stream_pipeline = True
+        self.assertTrue(self.link.stream(20, 2, -4, valid_until=1.35))
+        self.link._service(self.now)
+        self.now = 1.03
+        self.assertTrue(self.link.stream(16, 4, 2, valid_until=1.35))
+        self.link._service(self.now)
+        self.assertEqual(self.link.stream_outputs, ((20, 2, -4), (16, 4, 2)))
+        # 第一条 STREAM_OK 只确认第一条目标，第二条仍在途。
+        self.link._handle_line("STREAM_OK", self.now)
+        self.assertEqual(self.link.stream_outputs, ((20, 2, -4), (16, 4, 2)))
+        # 第二条 STREAM_OK 到达后才切到第二条。
         self.link._handle_line("STREAM_OK", self.now)
         self.assertEqual(self.link.stream_outputs, ((16, 4, 2),))
 
@@ -868,6 +911,39 @@ class StreamDedupTest(unittest.TestCase):
         self.link.stop()
         self.link._service(self.now)
         self.assertIn("STOP", self.peer.sent)
+
+    def test_deduped_stop_cancels_an_unsent_pending_stream_command(self):
+        """已停稳后主线程刚排入 stream() 但尚未写出时，stop(dedupe=True) 必须取消它。"""
+        self.link.stream(0, 0, 62, valid_until=1.30)
+        self.link._service(self.now)
+        self.link._handle_line("STREAM_OK", self.now)
+        self.link.stop()
+        self.link._service(self.now)
+        self.link._handle_line("STOPPED command", self.now)
+
+        before_stream = len(self.tx())
+        before_stop = len([line for line in self.peer.sent if line == "STOP"])
+        self.now = 1.15
+        self.assertTrue(self.link.stream(65, 0, 0, valid_until=1.45))
+        # 串口线程尚未写出，主线程立即判定 HOLD 并调用 dedupe 停车。
+        self.link.stop(dedupe=True)
+        self.link._service(self.now)
+        self.assertEqual(len(self.tx()), before_stream, '已被 HOLD 取消的待发流指令仍被写出')
+        after_stop = len([line for line in self.peer.sent if line == "STOP"])
+        self.assertEqual(after_stop - before_stop, 1)
+
+    def test_stream_dedupe_discards_a_superseded_pending_target(self):
+        """从 A 改排 B（未写出）又切回 A 时，去重分支必须撤销排队中的 B。"""
+        self.assertTrue(self.link.stream(65, 0, 0, valid_until=1.35))
+        self.link._service(self.now)
+        self.link._handle_line("STREAM_OK", self.now)
+
+        self.now = 1.02
+        self.assertTrue(self.link.stream(0, 0, 62, valid_until=1.35))
+        self.assertTrue(self.link.stream(65, 0, 0, valid_until=1.40))
+        self.link._service(self.now)
+        self.assertFalse(any(line.startswith("MECANUM_STREAM 0 0 62 ") for line in self.tx()),
+                         f'被覆盖的旧目标 B 仍被写出: {self.tx()}')
 
     def test_a_short_lease_still_renews_and_keeps_stop_inside_the_lease(self):
         """短租期也要排续期，但 stop_at 必须仍落在本次租期内。
@@ -1512,6 +1588,15 @@ class SlipMonitorTest(unittest.TestCase):
         self.assertIn("C", text)
         self.assertNotIn("B", text)
         self.assertEqual(self.monitor.describe({"A": "ok"}), "")
+
+    def test_channel_pwm_maps_logical_wheels_to_firmware_abcd_order(self):
+        # forward=80, ccw=20 -> 逻辑轮 (FL=60, FR=100, RL=60, RR=100)。
+        # 实车轮位 CBDA：FL->C, FR->B, RL->D, RR->A -> (A=100, B=100, C=60, D=60)。
+        self.assertEqual(channel_pwm(80, 0, 20, "CBDA 1 1 1 1"), (100, 100, 60, 60))
+        self.assertEqual(channel_pwm(80, 0, 20, "CBDA"), (100, 100, 60, 60))
+        self.assertEqual(channel_pwm(80, 0, 20, "CBDA 1 -1 1 -1"), (-100, -100, 60, 60))
+        with self.assertRaises(ValueError):
+            channel_pwm(80, 0, 0, "INVALID")
 
 
 if __name__ == "__main__":
