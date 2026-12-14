@@ -272,9 +272,11 @@ def main() -> int:
                         show_status_title(window, f"台架检测 | {bench_notice}")
                         recognition_notice = bench_notice
                 if args.config:
+                    from run_task import DEFAULT_TAG_HEIGHT_MM
                     scene, field_canvas, reason = observe(image, calib, now, detector=bench_detector,
                                                           detect_obstacles=False, tag_id=args.tag_id,
-                                                          tag_mm=args.tag_mm)
+                                                          tag_mm=args.tag_mm,
+                                                          tag_height_mm=DEFAULT_TAG_HEIGHT_MM)
                     pose = scene.get("tag_pose_mm")
                     if pose is not None:
                         cv2.putText(field_canvas, "x=%.1f y=%.1f h=%.1f" % pose, (12, 26),

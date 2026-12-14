@@ -16,14 +16,14 @@ CALIB = ROOT/'windows/field_calib.json'
 ACTIONS = {
     '1': ('capture', '手机取图、拍照和场地标定'),
     '2': ('tag', 'Tag 和红块检测'),
-    '3': ('task', '运行自主清扫（从开局开始）'),
-    '4': ('task-clusters', '直接逐群清扫（跳过开局和沿墙阶段）'),
+    '3': ('task', '运行自主清扫（90 秒，车底估计达 9 块后推块，终盘停靠对方半区）'),
+    '4': ('task-clusters', '直接逐群清扫（跳过收集，直接推块）'),
     '5': ('preview', '预览清扫策略（不接底盘）'),
     '6': ('keyboard', '键盘遥控小车'),
     '7': ('obstacles', '切换障碍（对方车体）检测开关'),
 }
 PREVIEWS = {
-    '1': ('task-preview', '从开局开始'),
+    '1': ('task-preview', '收集达 9 块后推块（默认比赛模式）'),
     '2': ('task-preview-clusters', '直接逐群清扫'),
 }
 TASK_OPTIONS = {

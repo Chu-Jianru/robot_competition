@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -181,6 +182,88 @@ class FieldCalibration:
         projected = cv2.perspectiveTransform(src, h).reshape(-1, 2)
         target = np.array([[0, 0], [self.size, 0], [self.size, self.size], [0, self.size]], np.float32)
         return float(np.abs(projected - target).max())
+
+    def camera_position(self) -> tuple[float, float, float] | None:
+        """由场地四角地面单应性反推相机 3D 位置 ``(Cx, Cy, Cz)``（场地米）。
+
+        坐标系与场地中心对齐：原点在 1.2 m 场地几何中心，``+x`` 向东、``+y`` 向北、
+        ``+z`` 竖直向上。只需四个地面内角与原图分辨率，无需棋盘格内参标定，
+        相机架在任意一侧、两端、四角或正上方均可自动解出。
+        """
+        if not self.source_size or len(self.source_size) != 2:
+            return None
+        w, h = float(self.source_size[0]), float(self.source_size[1])
+        if w <= 0 or h <= 0:
+            return None
+        corners = np.asarray(self.corners, dtype=np.float64)
+        if corners.shape != (4, 2) or not np.isfinite(corners).all():
+            return None
+        key = (corners.tobytes(), (w, h), float(self.field_mm))
+        cached = getattr(self, "_camera_pos_cache", None)
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        half = float(self.field_mm) / 2000.0
+        world_pts = np.array(
+            [[-half, half], [half, half], [half, -half], [-half, -half]],
+            dtype=np.float32,
+        )
+        homography = cv2.getPerspectiveTransform(
+            world_pts, corners.astype(np.float32)
+        ).astype(np.float64)
+        if not np.isfinite(homography).all() or abs(float(np.linalg.det(homography))) < 1e-12:
+            self._camera_pos_cache = (key, None)
+            return None
+        # 主点近似在画面中心，利用旋转列正交与等长两个线性约束直接解焦距 f^2：
+        # 无论相机在东西侧、南北端还是四角斜拍，两式至少一式良态。
+        shift = np.array(
+            [[1.0, 0.0, -w / 2.0], [0.0, 1.0, -h / 2.0], [0.0, 0.0, 1.0]],
+            dtype=np.float64,
+        )
+        shifted = shift @ homography
+        h1, h2 = shifted[:, 0], shifted[:, 1]
+        a1 = float(h1[2] * h2[2])
+        b1 = -float(h1[0] * h2[0] + h1[1] * h2[1])
+        a2 = float(h1[2] ** 2 - h2[2] ** 2)
+        b2 = float((h2[0] ** 2 + h2[1] ** 2) - (h1[0] ** 2 + h1[1] ** 2))
+        denom = a1 * a1 + a2 * a2
+        span = max(w, h)
+        f_lo, f_hi = 0.50 * span, 1.80 * span
+        f_default = 0.95 * span
+        focal = None
+        if math.hypot(float(h1[2]), float(h2[2])) > 0.08 and denom > 1e-8:
+            f2 = (a1 * b1 + a2 * b2) / denom
+            if f_lo * f_lo <= f2 <= f_hi * f_hi:
+                focal = math.sqrt(f2)
+        if focal is None:
+            focal = f_default
+        k_inv = np.array(
+            [[1.0 / focal, 0.0, -w / (2.0 * focal)],
+             [0.0, 1.0 / focal, -h / (2.0 * focal)],
+             [0.0, 0.0, 1.0]],
+            dtype=np.float64,
+        )
+        r1_raw = k_inv @ homography[:, 0]
+        r2_raw = k_inv @ homography[:, 1]
+        t_raw = k_inv @ homography[:, 2]
+        n1, n2 = float(np.linalg.norm(r1_raw)), float(np.linalg.norm(r2_raw))
+        if n1 < 1e-9 or n2 < 1e-9:
+            self._camera_pos_cache = (key, None)
+            return None
+        scale = 2.0 / (n1 + n2)
+        if scale * float(t_raw[2]) < 0.0:
+            scale = -scale
+        r1, r2, t_vec = scale * r1_raw, scale * r2_raw, scale * t_raw
+        rot = np.column_stack([r1, r2, np.cross(r1, r2)])
+        u_mat, _, vt_mat = np.linalg.svd(rot)
+        rot = u_mat @ vt_mat
+        if float(np.linalg.det(rot)) < 0.0:
+            rot[:, 2] *= -1.0
+        cam = -rot.T @ t_vec
+        if float(cam[2]) < 0.0:
+            cam = -cam
+        result = (float(cam[0]), float(cam[1]), float(cam[2])) if np.isfinite(cam).all() and cam[2] > 0.1 else None
+        self._camera_pos_cache = (key, result)
+        return result
 
 
 def draw_overlay(view: np.ndarray, calib: FieldCalibration) -> np.ndarray:

@@ -87,10 +87,11 @@ class FrameWriter:
 
 def field_frame(image, calib, stamp, detector=None):
     """Same call sequence as run_task.observe, keeping its counters."""
-    from run_task import observe
+    from run_task import DEFAULT_TAG_HEIGHT_MM, observe
     stats: dict = {}
     began = time.perf_counter()
-    scene, marked, label = observe(image, calib, stamp, stats, detector=detector)
+    scene, marked, label = observe(image, calib, stamp, stats, detector=detector,
+                                   tag_height_mm=DEFAULT_TAG_HEIGHT_MM)
     elapsed = (time.perf_counter() - began) * 1000
     blocks = [[round(float(b[0]), 4), round(float(b[1]), 4), round(float(b[2]), 4),
                round(float(b[3]), 4), bool(b[4])] for b in scene["blocks"]]

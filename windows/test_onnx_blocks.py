@@ -5,7 +5,7 @@ from unittest import mock
 
 import numpy as np
 
-from onnx_blocks import boxes_to_detections, build_detector, build_live_detector
+from onnx_blocks import boxes_to_detections, build_detector, build_live_detector, has_red_pixels
 
 
 class BoxesToDetectionsTest(unittest.TestCase):
@@ -86,6 +86,14 @@ class BuildDetectorTest(unittest.TestCase):
         self.assertIsNone(live.detect(object()))
         self.assertEqual(live.provider, "HSV")
         model.detect.assert_called_once()
+
+    def test_low_conf_rescue_accepts_shadowed_red_and_rejects_gray_shadow(self):
+        image = np.full((60, 60, 3), (45, 45, 45), np.uint8)
+        # 暗影中的红色物块（BGR 近似 HSV=[10, 235, 114]）
+        image[10:26, 10:26] = (10, 42, 114)
+        self.assertTrue(has_red_pixels(image, 10, 10, 26, 26))
+        # 纯灰色围栏暗影（无红色像素）
+        self.assertFalse(has_red_pixels(image, 34, 34, 52, 52))
 
 
 if __name__ == "__main__":

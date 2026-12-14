@@ -37,10 +37,10 @@ from vision_status import show_status_title, vision_wait_reason
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / "src" / "sweep_robot"))
 from sweep_robot.competition_policy import wrap
-from sweep_policy import (FENCE_INNER, MOTION_HORIZON_S, OUTLINE, SHORT_HORIZON_S, SHORT_LEASE_S,
+from sweep_policy import (COLLECT_TARGET, FENCE_INNER, MOTION_HORIZON_S, OUTLINE, SHORT_HORIZON_S, SHORT_LEASE_S,
                           WALL_HORIZON_S, WALL_PULSE_S, SweepPolicy, estimate_motion, local, world)
 
-DURATION = 90.0        # 仅在传 --duration 时生效；默认不限时
+DURATION = 90.0
 MAX_AGE = 0.35
 STREAM_RESERVE = STREAM_MIN_MS / 1000 + STREAM_SEND_MARGIN_S
 # 短驱动（贴墙、微调、接近航点）复用同一帧的上限。旧实现要求「必须是全新帧」，
@@ -72,8 +72,14 @@ RETRY_BACKOFF_MAX_S = 30.0
 # --record 的上限：一局 90 s 按 0.4 s 一帧约 225 张，留足余量但不至于写满磁盘。
 RECORD_MAX_FRAMES = 900
 # 暂停后条件自行满足时自动恢复，不再等人工按空格；留一小段沉降时间，
-# 避免刚恢复就抢在停车回执和稳定位姿之前发车。
+# 避免刚恢复就抢在停车回执和稳定位姿之前发车。比赛期间绝不因恢复次数上限永久停机；
+# 连续抖动超过 AUTO_RETRIES 次时改用更长沉降间隔（AUTO_RESUME_BACKOFF_S）温和退避。
 AUTO_RESUME_DELAY_S = 0.5
+AUTO_RESUME_BACKOFF_S = 1.0
+# 画面本身有效且相机无报错时，短暂超过 MAX_AGE（如 vision_ms≈175 ms 导致
+# frame_age_ms 偶发 355–380 ms）只通过 fresh() 保持停车等待下一帧，不立刻
+# 触发任务暂停和丢弃路线；持续超过 STALE_PAUSE_S 才按真正断流暂停。
+STALE_PAUSE_S = 0.85
 # 恢复前要求连续稳定帧数。每帧约 33 ms（30 Hz）。它发生在停车冷却期内，
 # 通常不单独拖长恢复时间；调小会在位姿抖动时带偏起步方向，不建议动。
 STABLE_FRAMES = 3
@@ -109,7 +115,9 @@ class TaskState(str, Enum):
 
 BLOCK_OVERLAP_LIMIT = .70
 WHEEL_OVERLAP_LIMIT = .80
+WHEEL_PARALLAX_OVERLAP_LIMIT = .60
 WHEEL_OUTER_PAD_M = .008
+WHEEL_HEIGHT_M = .065
 OPPONENT_WHEEL_CONTACT_MM = 5.
 OPPONENT_WHEEL_CONTACT_FRACTION = .16
 WINDOW = "Push Block Robot"
@@ -121,10 +129,16 @@ DRIVE_CONFIG_PATH = HERE / "task_drive.json"
 # 无明显放大时允许的 Tag 投影边界余量。
 TAG_EDGE_TOLERANCE_MM = 60.0
 SEAM_HOLD_S = .8
-# 红块中心可越过场地边界的距离。贴墙块会因视差整体外移，但它仍算场内目标。
-BLOCK_EDGE_TOLERANCE_MM = 80.0
-# 画布边缘额外保留的像素，避免贴墙轮廓在画布边界上被二次截断。
-EDGE_BLEED_PX = 8
+# 视差校正参数：车顶 Tag 离地较高，侧拍/端拍时会沿远离相机方向投影偏移；
+# 用四角单应性反推的 3D 机位 + 车顶 Tag 实测离地高度（默认 150 mm，传 0 时自动按 Tag 放大率）压回地面坐标。
+DEFAULT_TAG_HEIGHT_MM = 150.0
+BLOCK_HALF_HEIGHT_M = .010
+PARALLAX_RATIO_MAX = .35
+TAG_SIDE_HISTORY_MAX = 15
+# 贴墙块的投影中心和可见轮廓都须靠近围栏内沿。两项余量覆盖一个约 20 mm
+# 红块的尺度，以及贴墙时的视差和遮挡。
+BLOCK_WALL_CENTER_MM = 25.0
+BLOCK_WALL_CONTOUR_MM = 12.0
 # Roof tag sits ahead of chassis centre and right of its lateral midpoint.
 # These outlines follow the observed real car in tag-relative metres (forward, left).
 ROBOT_OUTLINE = np.array(OUTLINE)
@@ -137,6 +151,12 @@ ROBOT_WHEELS = (
     # Two exposed wheel regions measured from the Dec 1 wall-side captures.
     np.array([(.015, .085), (.015, .132), (-.036, .132), (-.036, .085)]),
     np.array([(-.043, .092), (-.043, .132), (-.087, .132), (-.087, .092)]),
+)
+# Symmetric wheel footprints in tag-relative (forward, left) metres for 3D
+# parallax projection, keeping the central intake channel and front brush clear.
+WHEEL_PRISMS = (
+    np.array([(.002, .050), (.002, .113), (-.154, .113), (-.154, .050)], dtype=np.float64),
+    np.array([(.002, -.089), (.002, -.031), (-.154, -.031), (-.154, -.089)], dtype=np.float64),
 )
 
 
@@ -222,35 +242,99 @@ def project_robot_outline(points, pose, mm_per_px, *, offset=0.0, tag_mm=50.):
     return np.float32(center + pixels_per_metre * (points @ [[c, -s], [-s, -c]]))
 
 
-def tag_ground_position(pose, calib, bias, tag_mm):
-    """Limit only the planning position when a decoded roof tag projects past the wall."""
+def project_wheel_prisms(pose, calib, tag_parallax, camera_pos, *, offset=0.0):
+    """Project symmetric 3D wheel prisms spanning z in [0, WHEEL_HEIGHT_M] onto the canvas."""
+    half = calib.field_mm / 2000.0
+    metres = calib.mm_per_px / 1000.0
+    cx, cy, cz = camera_pos
+    tx_m = pose.x_mm / 1000.0 - half
+    ty_m = pose.y_mm / 1000.0 - half
+    gx = tx_m - tag_parallax * (tx_m - cx)
+    gy = ty_m - tag_parallax * (ty_m - cy)
+    yaw = math.radians(pose.heading_deg)
+    c, s = math.cos(yaw), math.sin(yaw)
+    polygons = []
+    for prism in WHEEL_PRISMS:
+        world_x = gx + prism[:, 0] * c - prism[:, 1] * s
+        world_y = gy + prism[:, 0] * s + prism[:, 1] * c
+        pts = []
+        for z in (0.0, WHEEL_HEIGHT_M):
+            scale = z / (cz - z)
+            img_x = world_x + scale * (world_x - cx)
+            img_y = world_y + scale * (world_y - cy)
+            px = offset + (half + img_x) / metres
+            py = offset + (half - img_y) / metres
+            pts.append(np.column_stack([px, py]))
+        hull = cv2.convexHull(np.vstack(pts).astype(np.float32)).reshape(-1, 2).astype(np.float32)
+        polygons.append(hull)
+    return polygons
+
+
+def parallax_ratio(side_mm, tag_mm, camera_pos=None, tag_height_mm=None):
+    """Return h / Cz contraction ratio for projecting an elevated roof tag onto z=0."""
+    if camera_pos is None:
+        return 0.0
+    _cx, _cy, cz = camera_pos
+    if tag_height_mm is not None and tag_height_mm > 0. and cz > .25:
+        return min(PARALLAX_RATIO_MAX, max(0.0, (tag_height_mm / 1000.0) / cz))
+    if side_mm is not None and tag_mm > 0. and side_mm > tag_mm * 1.005:
+        return min(PARALLAX_RATIO_MAX, max(0.0, 1.0 - tag_mm / side_mm))
+    return 0.0
+
+
+def tag_ground_position(pose, calib, bias, tag_mm, *, tag_height_mm=None, side_mm=None):
+    """Project an elevated roof tag back to its ground footprint (z=0)."""
     half = calib.field_mm / 2000
-    x, y = pose.x_mm / 1000 - half, pose.y_mm / 1000 - half
+    x_proj, y_proj = pose.x_mm / 1000 - half, pose.y_mm / 1000 - half
+    camera_pos = calib.camera_position() if hasattr(calib, "camera_position") else None
+    eff_side = side_mm if side_mm is not None else pose.side_mm
+    ratio = parallax_ratio(eff_side, tag_mm, camera_pos, tag_height_mm)
+    if camera_pos is not None and ratio > 0.:
+        cx, cy, _cz = camera_pos
+        x = x_proj - ratio * (x_proj - cx)
+        y = y_proj - ratio * (y_proj - cy)
+    else:
+        x, y = x_proj, y_proj
+    raw_excess = max(abs(x_proj), abs(y_proj)) - half
     excess = max(abs(x), abs(y)) - half
     # An elevated tag also projects larger. Use its observed scale as evidence
     # for the additional edge allowance, bounded by the calibrated canvas.
-    magnification = max(0., pose.side_mm / tag_mm - 1.)
+    magnification = max(0., eff_side / tag_mm - 1.)
     allowance = max(TAG_EDGE_TOLERANCE_MM / 1000,
                     min(calib.margin_mm / 1000, half * magnification + .015))
     if excess >= allowance:
         return None, False
-    if excess > 0.:
+    if abs(x) > FENCE_INNER or abs(y) > FENCE_INNER:
         # Keep the display and wheel masks on the actual image projection.
-        # Give the planner a wall-contact position for outward/inward motion checks.
-        x = math.copysign(FENCE_INNER, x) if abs(x) > half else x
-        y = math.copysign(FENCE_INNER, y) if abs(y) > half else y
-    return (x, y - bias, math.radians(pose.heading_deg)), excess > 0.
+        # Give the planner a wall-contact position strictly inside FENCE_INNER.
+        x = math.copysign(FENCE_INNER, x) if abs(x) > FENCE_INNER else x
+        y = math.copysign(FENCE_INNER, y) if abs(y) > FENCE_INNER else y
+    return (x, y - bias, math.radians(pose.heading_deg)), (raw_excess > 0. or excess > 0.)
 
 
-def is_wheel_detection(contour, center, wheels):
-    """Check that one wheel covers the candidate's center and most of its hull."""
-    matching = [wheel for wheel in wheels if cv2.pointPolygonTest(wheel, center, False) >= 0]
-    if not matching:
+def is_wheel_detection(contour, center, wheels, *, overlap_limit=WHEEL_OVERLAP_LIMIT):
+    """Check that wheels cover the candidate's center and most of its hull."""
+    if not wheels or not any(cv2.pointPolygonTest(wheel, center, False) >= 0 for wheel in wheels):
         return False
-    hull = cv2.convexHull(contour)
+    hull = cv2.convexHull(np.asarray(contour, np.float32))
     area = cv2.contourArea(hull)
-    return area > 0 and any(cv2.intersectConvexConvex(wheel, hull)[0] >= WHEEL_OVERLAP_LIMIT * area
-                            for wheel in matching)
+    if area <= 0:
+        return False
+    if any(cv2.intersectConvexConvex(wheel, hull)[0] >= overlap_limit * area for wheel in wheels):
+        return True
+    if len(wheels) > 1:
+        hull_int = np.rint(hull).astype(np.int32)
+        x, y, width, height = cv2.boundingRect(hull_int)
+        if width > 0 and height > 0:
+            wheel_mask = np.zeros((height, width), np.uint8)
+            for wheel in wheels:
+                cv2.fillPoly(wheel_mask, [np.rint(wheel).astype(np.int32) - (x, y)], 255)
+            cand_mask = np.zeros_like(wheel_mask)
+            cv2.fillPoly(cand_mask, [hull_int - (x, y)], 255)
+            cand_pixels = cv2.countNonZero(cand_mask)
+            return (cand_pixels > 0
+                    and cv2.countNonZero(cv2.bitwise_and(cand_mask, wheel_mask)) >= overlap_limit * cand_pixels)
+    return False
 
 
 def on_opponent_chassis(block, silhouettes, mm_per_px):
@@ -284,10 +368,32 @@ def on_opponent_chassis(block, silhouettes, mm_per_px):
     return False
 
 
+def block_floor_sample(center, contour, border, mm_per_px):
+    """Return a floor-colour sample point for a plausible on-field block."""
+    point = tuple(map(float, center))
+    distance_mm = cv2.pointPolygonTest(border, point, True) * mm_per_px
+    if distance_mm >= 0:
+        return point
+    if distance_mm < -BLOCK_WALL_CENTER_MM:
+        return None
+    contour_slack_px = BLOCK_WALL_CONTOUR_MM / mm_per_px
+    if not any(cv2.pointPolygonTest(border, tuple(map(float, vertex)), True) >= -contour_slack_px
+               for vertex in contour):
+        return None
+
+    # Sample at the nearest point on the fitted wall, where the ground is
+    # visible, even if the candidate's entire projected contour is outside.
+    edges = np.roll(border, -1, axis=0) - border
+    along = ((center - border) * edges).sum(axis=1) / (edges * edges).sum(axis=1)
+    points = border + np.clip(along, 0., 1.)[:, None] * edges
+    return tuple(map(float, points[np.argmin(np.linalg.norm(points - center, axis=1))]))
+
+
 @dataclass(frozen=True)
 class ProjectedBlock:
     contour: np.ndarray
     center: tuple[float, float]
+    floor_sample: tuple[float, float]
     bounds: tuple[float, float, float, float]
     priority: tuple[float, bool, float]
 
@@ -305,13 +411,16 @@ def overlapping_boxes(a, b):
 # 路线按段着色：推送=橙、通行=青、原地转向=灰、退出接触=粉、换站位=绿。
 ROUTE_COLORS = {
     'collect': (70, 215, 255),
+    'scoop': (70, 235, 255),
     'push': (40, 190, 255),
     'transit': (230, 220, 30),
     'turn': (205, 205, 205),
     'retreat': (255, 170, 205),
     'reposition': (120, 230, 90),
+    'park': (100, 240, 140),
 }
-ROUTE_LABELS = {'push': 'P', 'collect': 'C', 'transit': 'T', 'turn': 'N', 'retreat': 'R', 'reposition': 'S'}
+ROUTE_LABELS = {'push': 'P', 'collect': 'C', 'scoop': 'C', 'transit': 'T', 'turn': 'N',
+                'retreat': 'R', 'reposition': 'S', 'park': 'K'}
 # 线一律垫一层深色描边：场地一半黄一半蓝，单色线在某一半上会糊掉。
 ROUTE_SHADOW = (24, 22, 20)
 GHOST_COLOR = (90, 255, 90)
@@ -523,7 +632,7 @@ def observe_pixels(image, detector, scene, *, known_tags=(), tag_id=TAG_ID, know
 
 
 def observe(image, calib, stamp, stats=None, detector=None, *, home_side="blue", detect_obstacles=True,
-            tag_id=TAG_ID, tag_mm=50., previous_scene=None):
+            tag_id=TAG_ID, tag_mm=50., previous_scene=None, tag_height_mm=None, draw_blocks=True):
     """Warp one frame and return the scene the policy sees.
 
     `stats` is an optional dict that receives this frame's decision counters
@@ -561,10 +670,15 @@ def observe(image, calib, stamp, stats=None, detector=None, *, home_side="blue",
     # 裁剪到四边形内侧会把它们的轮廓截掉。场地内部的几何计算仍在场地视图里做，
     # 这样 `find_seam` 和 `rectified_floor_border` 的“场地铺满整图”前提不变。
     view = calib.warp_bleed(image)
-    field_view = calib.warp(image)
     off = calib.offset
     hsv = cv2.cvtColor(view, cv2.COLOR_BGR2HSV)
-    field_hsv = cv2.cvtColor(field_view, cv2.COLOR_BGR2HSV)
+    off_i = int(round(off))
+    if (abs(off - off_i) < 1e-6 and 0 <= off_i
+            and off_i + calib.size <= hsv.shape[0]
+            and off_i + calib.size <= hsv.shape[1]):
+        field_hsv = hsv[off_i:off_i + calib.size, off_i:off_i + calib.size]
+    else:
+        field_hsv = cv2.cvtColor(calib.warp(image), cv2.COLOR_BGR2HSV)
     blue = cv2.inRange(field_hsv, *HSV["blue"])
     yellow = cv2.inRange(field_hsv, *HSV["yellow"])
     seam = find_seam(blue, yellow)
@@ -609,7 +723,23 @@ def observe(image, calib, stamp, stats=None, detector=None, *, home_side="blue",
     centred = np.array([[metres, 0, -.6], [0, -metres, .6], [0, 0, 1]])
     homography = calib.homography()
     bias = .6 - metres * seam
-    robot, wall_projection = tag_ground_position(pose, calib, bias, tag_mm) if pose else (None, False)
+    camera_pos = calib.camera_position() if hasattr(calib, "camera_position") else None
+    side_history = ()
+    smoothed_side_mm = None
+    if pose is not None:
+        prev_history = (previous_scene.get("tag_side_history", ())
+                        if isinstance(previous_scene, dict) else ())
+        side_history = (*prev_history, float(pose.side_mm))[-TAG_SIDE_HISTORY_MAX:]
+        smoothed_side_mm = float(np.median(side_history))
+    tag_parallax = parallax_ratio(smoothed_side_mm, tag_mm, camera_pos, tag_height_mm)
+    block_parallax = (min(.05, BLOCK_HALF_HEIGHT_M / camera_pos[2])
+                      if camera_pos is not None and camera_pos[2] > .25 and tag_parallax > .005
+                      else 0.0)
+    robot, wall_projection = (
+        tag_ground_position(pose, calib, bias, tag_mm,
+                            tag_height_mm=tag_height_mm, side_mm=smoothed_side_mm)
+        if pose else (None, False)
+    )
     tag_outside = pose is not None and robot is None
     if home_side is None and robot is not None and not tag_outside:
         home_side = "blue" if robot[1] < 0 else "yellow"
@@ -633,39 +763,37 @@ def observe(image, calib, stamp, stats=None, detector=None, *, home_side="blue",
     cv2.line(marked, (0, round(seam + off)), (marked.shape[1] - 1, round(seam + off)),
              (255, 255, 0), 2)
     border = rectified_floor_border(field_hsv, blue, yellow)
-    # 画布比场地大一圈：贴墙的轮廓允许越过场地边界，只在场外留够余量后丢弃。
-    low_edge, high_edge = off - EDGE_BLEED_PX, off + calib.size + EDGE_BLEED_PX
     wheels = []
+    wheel_overlap_limit = WHEEL_OVERLAP_LIMIT
     if pose is not None:
-        for wheel in ROBOT_WHEELS:
-            padded = wheel.copy()
-            outer = np.argmax(np.abs(wheel[:, 1]))
-            side = wheel[outer, 1]
-            padded[wheel[:, 1] == side, 1] += math.copysign(WHEEL_OUTER_PAD_M, side)
-            wheels.append(project_robot_outline(padded, pose, calib.mm_per_px, offset=off, tag_mm=tag_mm))
+        if camera_pos is not None and camera_pos[2] > .25 and tag_parallax > .005:
+            wheels = project_wheel_prisms(pose, calib, tag_parallax, camera_pos, offset=off)
+            wheel_overlap_limit = WHEEL_PARALLAX_OVERLAP_LIMIT
+        else:
+            for wheel in ROBOT_WHEELS:
+                padded = wheel.copy()
+                outer = np.argmax(np.abs(wheel[:, 1]))
+                side = wheel[outer, 1]
+                padded[wheel[:, 1] == side, 1] += math.copysign(WHEEL_OUTER_PAD_M, side)
+                wheels.append(project_robot_outline(padded, pose, calib.mm_per_px, offset=off, tag_mm=tag_mm))
     wheel_hits = 0
     projected = []
     for block in detections:
-        contour = image_to_world(homography, block["contour_px"]).reshape(-1, 2) + off
-        x, y = image_to_world(homography, [block["center_px"]])[0] + off
-        if not (low_edge <= x < high_edge and low_edge <= y < high_edge):
+        field_contour = image_to_world(homography, block["contour_px"]).reshape(-1, 2)
+        field_center = image_to_world(homography, [block["center_px"]])[0]
+        floor_sample = block_floor_sample(field_center, field_contour, border, calib.mm_per_px)
+        if floor_sample is None:
             continue
-        # 中心在场地外、但轮廓有相当部分压在场内的贴墙块要保留：此前它被整体
-        # 丢弃，或者被边界截断后尺寸算小，策略因此低估墙边那一堆。
-        if (x < off or x >= off + calib.size or y < off or y >= off + calib.size):
-            edge_distance_px = max(off - x, x - (off + calib.size), off - y, y - (off + calib.size))
-            if edge_distance_px > BLOCK_EDGE_TOLERANCE_MM / calib.mm_per_px:
-                continue
-        elif cv2.pointPolygonTest(border, (float(x - off), float(y - off)), False) < 0:
-            continue
+        contour = field_contour + off
+        x, y = field_center + off
         # 轮区容许少量轮廓越界，范围留在各个轮子附近，刷前仍可见真块。
-        if is_wheel_detection(contour, (float(x), float(y)), wheels):
+        if is_wheel_detection(contour, (float(x), float(y)), wheels, overlap_limit=wheel_overlap_limit):
             wheel_hits += 1
             continue
         low, high = contour.min(axis=0), contour.max(axis=0)
         priority = (float(block.get("score", 0.)), not block.get("size_inferred_seed", False),
                     cv2.contourArea(contour))
-        projected.append(ProjectedBlock(contour, (x, y), (*low, *high), priority))
+        projected.append(ProjectedBlock(contour, (x, y), floor_sample, (*low, *high), priority))
     unique = distinct_blocks(projected)
     overlap_dropped = len(projected) - len(unique)
     opponent_wheels = 0
@@ -718,15 +846,14 @@ def observe(image, calib, stamp, stats=None, detector=None, *, home_side="blue",
         stats["overlap_dropped"] = overlap_dropped
         stats["dropped"] += wheel_hits + opponent_wheels + overlap_dropped
         stats["kept"] = len(unique)
+    defer_block_draw = (not draw_blocks and pose is not None and not tag_outside and home_side is not None)
     for block in unique:
         contour = block.contour
         x, y = block.center
         dx, dy = np.max(np.abs(contour - [x, y]), axis=0) * metres
         radius = math.ceil(max(dx, dy) / metres + 10 / calib.mm_per_px)
-        # `blue` / `yellow` 来自场地视图，取样要减回 offset。
-        # 贴墙红块受视差影响可能投影到场地外侧，但对应地面仍在最近边沿内侧，
-        # 将取样中心夹回场地范围内，避免越界产生负维度异常或空切片误判。
-        xx, yy = round(float(x - off)), round(float(y - off))
+        # 地面取样点已在无边距场地视图内。围栏拟合可能有亚像素误差。
+        xx, yy = map(round, block.floor_sample)
         sx = min(max(0, xx), blue.shape[1] - 1)
         sy = min(max(0, yy), blue.shape[0] - 1)
         x0, x1 = max(0, sx - radius), min(blue.shape[1], sx + radius + 1)
@@ -742,10 +869,16 @@ def observe(image, calib, stamp, stats=None, detector=None, *, home_side="blue",
             color = (0, 0, 255)
         else:
             own = direction * (b - g) > 0
-            scene["blocks"].append((direction * ((x-off)*metres-.6), direction * (seam - (y-off))*metres,
+            bx_raw = (x - off) * metres - .6
+            by_raw = .6 - (y - off) * metres
+            if block_parallax > 0. and camera_pos is not None:
+                bx_raw -= block_parallax * (bx_raw - camera_pos[0])
+                by_raw -= block_parallax * (by_raw - camera_pos[1])
+            scene["blocks"].append((direction * bx_raw, direction * (by_raw - bias),
                                     max(.005, dx), max(.005, dy), own))
             color = (0, 235, 0) if own else (0, 180, 255)
-        cv2.polylines(marked, [np.int32(contour)], True, color, 2)
+        if not defer_block_draw:
+            cv2.polylines(marked, [np.int32(contour)], True, color, 2)
     scene.update(field_visible=True, red_count=len(unique))
     scene["tag_ids"] = [marker.tag_id for marker in markers]
     for marker in markers:
@@ -757,6 +890,19 @@ def observe(image, calib, stamp, stats=None, detector=None, *, home_side="blue",
     if tag_outside:
         return fail("tag outside field", marked)
     scene["tag_pose_mm"] = (pose.x_mm, pose.y_mm, pose.heading_deg)
+    # 预览叠加：若视差校正明显拉回了地面落点，画出车底真实地面落点与竖直投影连线。
+    gx_px = (robot[0] + .6) / metres + off
+    gy_px = (.6 - (robot[1] + bias)) / metres + off
+    tx_px = pose.center_px[0] + off
+    ty_px = pose.center_px[1] + off
+    parallax_shift_px = math.hypot(gx_px - tx_px, gy_px - ty_px)
+    if parallax_shift_px >= 2.:
+        t_pt = (round(tx_px), round(ty_px))
+        g_pt = (round(gx_px), round(gy_px))
+        cv2.line(marked, t_pt, g_pt, (20, 20, 20), 4, cv2.LINE_AA)
+        cv2.line(marked, t_pt, g_pt, (255, 240, 60), 2, cv2.LINE_AA)
+        cv2.circle(marked, g_pt, 8, (20, 20, 20), -1, cv2.LINE_AA)
+        cv2.circle(marked, g_pt, 6, (80, 255, 160), -1, cv2.LINE_AA)
     # The planner's negative-y half is always home. A half-turn preserves the
     # robot's local velocity axes for a yellow-side start.
     if direction == -1:
@@ -766,10 +912,21 @@ def observe(image, calib, stamp, stats=None, detector=None, *, home_side="blue",
     wall_y = direction * (.6 - far_edge[:, 1] * metres)
     wall_slope = float((wall_y[1] - wall_y[0]) / (wall_x[1] - wall_x[0]))
     opponent_wall_ground = float(wall_y.mean() - wall_slope * wall_x.mean())
-    scene.update(valid=True, robot=robot, home_side=home_side,
+    # 按策略坐标保存左右侧墙的地面直线 x = intercept + slope * (y + seam_bias)。
+    side_walls = []
+    for indices in ((0, 3), (1, 2)):
+        edge = border[list(indices)].astype(float)
+        xs = direction * (edge[:, 0] * metres - .6)
+        ys = direction * (.6 - edge[:, 1] * metres)
+        slope = float((xs[1] - xs[0]) / (ys[1] - ys[0]))
+        side_walls.append((float(xs.mean() - slope * ys.mean()), slope))
+    scene.update(valid=True, robot=robot, home_side=home_side, side_walls=tuple(sorted(side_walls)),
                  seam_bias=direction * bias, seam_px=seam, seam_measured_at=seam_measured_at,
                  opponent_wall_ground=opponent_wall_ground, opponent_wall_slope=wall_slope,
+                 block_parallax=block_parallax,
                  tag_side_mm=pose.side_mm,
+                 tag_side_history=side_history,
+                 parallax_shift_mm=round(parallax_shift_px * calib.mm_per_px, 1),
                  tag_corners_px=tags[0]["corners_px"])
     if wall_projection:
         scene["tag_wall_projection"] = True
@@ -778,6 +935,33 @@ def observe(image, calib, stamp, stats=None, detector=None, *, home_side="blue",
     if recovered_tag:
         scene["tag_source"] = "source_roi"
     return scene, marked, "vision ready"
+
+
+def draw_confirmed_blocks(marked, scene, calib):
+    """Draw multi-frame confirmed block boxes onto the preview canvas."""
+    off = calib.offset
+    metres = calib.mm_per_px / 1000.0
+    direction = -1 if scene["home_side"] == "yellow" else 1
+    seam_bias = float(scene.get("seam_bias", 0.0))
+    block_parallax = float(scene.get("block_parallax", 0.0))
+    camera_pos = calib.camera_position() if (block_parallax > 0. and hasattr(calib, "camera_position")) else None
+    for bx, by, hx, hy, own in scene["blocks"]:
+        fx = direction * bx
+        fy = direction * (by + seam_bias)
+        if camera_pos is not None and 0. < block_parallax < 1.:
+            fx = (fx - block_parallax * camera_pos[0]) / (1.0 - block_parallax)
+            fy = (fy - block_parallax * camera_pos[1]) / (1.0 - block_parallax)
+        cx_px = off + (0.6 + fx) / metres
+        cy_px = off + (0.6 - fy) / metres
+        rx_px = max(2.0, hx / metres)
+        ry_px = max(2.0, hy / metres)
+        box = np.rint(np.float32([
+            [cx_px - rx_px, cy_px - ry_px],
+            [cx_px + rx_px, cy_px - ry_px],
+            [cx_px + rx_px, cy_px + ry_px],
+            [cx_px - rx_px, cy_px + ry_px],
+        ])).astype(np.int32)
+        cv2.polylines(marked, [box], True, (0, 235, 0) if own else (0, 180, 255), 2)
 
 
 def latest_scene(new, held):
@@ -796,13 +980,15 @@ def latest_scene(new, held):
 
 class VisionWorker:
     def __init__(self, camera, calib, rotation, stabilizer=None, detector=None, *,
-                 keep_source=False, detect_obstacles=True, clock=time.monotonic):
+                 keep_source=False, detect_obstacles=True, clock=time.monotonic,
+                 tag_height_mm=None):
         self.camera, self.calib, self.rotation = camera, calib, rotation
         self.stabilizer = stabilizer
         self.detector = detector
         self.keep_source = keep_source
         self.detect_obstacles = detect_obstacles
         self.clock = clock
+        self.tag_height_mm = tag_height_mm
         self.home_side = None
         self.latest = None
         self.display_latest = None
@@ -843,7 +1029,9 @@ class VisionWorker:
                     scene, marked, label = observe(image, None if waiting_rotation else self.calib, stamp,
                                                    detector=self.detector, home_side=self.home_side,
                                                    detect_obstacles=self.detect_obstacles,
-                                                   previous_scene=self.held)
+                                                   previous_scene=self.held,
+                                                   tag_height_mm=self.tag_height_mm,
+                                                   draw_blocks=(self.stabilizer is None))
                     if waiting_rotation:
                         label = "waiting for field orientation"
                     # Invalid frames do not advance the tracker.
@@ -854,6 +1042,9 @@ class VisionWorker:
                         tracked_side = None  # Reset on the next valid frame if the update fails.
                         scene["observed_blocks"] = scene["blocks"]
                         scene["blocks"] = self.stabilizer.update(scene["blocks"], stamp)
+                        scene["red_count"] = len(scene["blocks"])
+                        if self.calib is not None:
+                            draw_confirmed_blocks(marked, scene, self.calib)
                         tracked_side = side
                     if self.keep_source:
                         scene["source_image"] = image
@@ -921,13 +1112,13 @@ def can_start(scene):
             and abs(y + scene.get("seam_bias", 0.)) < limit)
 
 
-def pose_changed_too_fast(scene, previous):
+def pose_changed_too_fast(scene, previous, *, max_dt=MAX_AGE):
     dt = scene["stamp"] - previous["stamp"]
-    if not 0 < dt <= MAX_AGE:
+    if not 0 < dt <= max_dt:
         return True
     yaw = scene["robot"][2] - previous["robot"][2]
     return (math.dist(scene["robot"][:2], previous["robot"][:2]) > .025 + .5 * dt
-            or abs(math.atan2(math.sin(yaw), math.cos(yaw))) > .18 + 1.5 * dt)
+            or abs(math.atan2(math.sin(yaw), math.cos(yaw))) > .20 + 3.6 * dt)
 
 
 def task_vision(args, calib, *, keep_source=False, detect_obstacles=True, clock=time.monotonic):
@@ -937,7 +1128,8 @@ def task_vision(args, calib, *, keep_source=False, detect_obstacles=True, clock=
     detector, _label = build_live_detector(args.detector, args.onnx_model, args.onnx_device)
     return VisionWorker(camera, calib, args.rotate,
                         None if args.no_track else BlockStabilizer(), detector,
-                        keep_source=keep_source, detect_obstacles=detect_obstacles, clock=clock)
+                        keep_source=keep_source, detect_obstacles=detect_obstacles, clock=clock,
+                        tag_height_mm=getattr(args, "tag_height_mm", None))
 
 
 class TaskDiagnostics:
@@ -1170,7 +1362,7 @@ def run(args, calib, drive):
     # Share the finer clock across frame stamps, planning and serial deadlines.
     clock = time.perf_counter
     duration = getattr(args, "duration", DURATION) or math.inf
-    start_stage = getattr(args, "start_stage", "opening")
+    start_stage = getattr(args, "start_stage", "collect")
     policy = SweepPolicy(duration=duration, start_stage=start_stage)
     vision = task_vision(args, calib, detect_obstacles=args.obstacles, clock=clock)
     camera = vision.camera
@@ -1235,6 +1427,7 @@ def run(args, calib, drive):
     last_observed_stamp = None
     stable = 0
     jump_frames = 0            # 连续位姿跳变的帧数，见 POSE_JUMP_LIMIT
+    had_transient_stale = False
     last_notice = None
     last_title = None
     queued_output = None
@@ -1244,6 +1437,15 @@ def run(args, calib, drive):
     mode = f"task {drive.port}/{drive.layout}" if link else "preview"
     backend = vision.detector.provider if vision.detector is not None else "HSV"
     diagnostics.add(diagnostics.began, f"{mode} | detector={backend} | obstacles={args.obstacles}")
+    cam_pos = calib.camera_position() if calib is not None and hasattr(calib, "camera_position") else None
+    if cam_pos is not None:
+        tag_height = getattr(args, "tag_height_mm", None)
+        height_note = (f"固定 Tag 高度 {tag_height:.0f} mm"
+                       if tag_height is not None and tag_height > 0 else "自动按 Tag 投影尺度")
+        cam_msg = (f"相机视差校正已启用：反推机位 ({cam_pos[0]:+.2f}, {cam_pos[1]:+.2f}, {cam_pos[2]:.2f}) m，"
+                   f"{height_note}还原地面坐标")
+        print(cam_msg, flush=True)
+        diagnostics.add(diagnostics.began, cam_msg)
     try:
         if not args.obstacles:
             print("障碍检测开关关闭：不识别、也不避让对方车体（主菜单 7 可打开）。", flush=True)
@@ -1288,8 +1490,9 @@ def run(args, calib, drive):
             running = started is not None and not paused
             holding_scene = False
             if running and not vision_problem:
+                gap_limit = STALE_PAUSE_S if had_transient_stale else MAX_AGE
                 if (valid and last_scene is not None and scene is not last_scene
-                        and pose_changed_too_fast(scene, last_scene)):
+                        and pose_changed_too_fast(scene, last_scene, max_dt=gap_limit)):
                     # 主循环会多次读取同一相机帧，只在新帧上累计跳变。
                     jump_frames += int(new_observation)
                     valid = False
@@ -1303,8 +1506,11 @@ def run(args, calib, drive):
                     # 只复用经过任务检查的场景，避免把上一张跳变帧用作定位。
                     scene, frame = last_scene, last_frame
                     valid = holding_scene = True
+                if valid:
+                    had_transient_stale = False
             else:
                 jump_frames = 0
+                had_transient_stale = False
             if valid and scene is not last_scene:
                 side = scene["home_side"]
                 if not running and policy_side != side:
@@ -1333,7 +1539,18 @@ def run(args, calib, drive):
             visual_label = "WAIT: phone/camera" if vision_problem else label
             link_detail = (f"底盘 {link.port} 连接异常 · {link_problem.rstrip('。 ')}。" if link_problem
                            else "等待底盘握手。" if link and not link.ready else "")
-            if running and (not valid or (link and (link_problem or not link.ready))):
+            # 画面本身有效、相机与底盘均无报错时，偶发超过 MAX_AGE(350 ms) 但未到
+            # STALE_PAUSE_S 的短暂抖动只停机等下一帧（fresh() 会拦下运动指令），
+            # 不直接暂停并丢掉正在执行的整条路线，避免半路跳路径和累计无效暂停。
+            transient_stale = (running and not valid and not vision_problem
+                               and not (link and (link_problem or not link.ready))
+                               and label == "vision stale"
+                               and scene is not None and scene.get("valid")
+                               and now - scene["stamp"] < STALE_PAUSE_S)
+            if transient_stale:
+                had_transient_stale = True
+            if running and ((not valid and not transient_stale)
+                            or (link and (link_problem or not link.ready))):
                 if link:
                     link.stop()
                 paused = True
@@ -1355,13 +1572,10 @@ def run(args, calib, drive):
                 last_scene, last_frame = scene, frame
                 resume_at = None
                 set_state(TaskState.PAUSED, pause_reason, scene)
-            # 比赛期间无人干预：只要链路异常就安排自动重连，不限于「刚暂停」那一帧
-            # ——暂停后蓝牙才掉线、或握手还没完成就超时，同样要自己重连。
-            if (link and link_problem is not None and retry_at is None
-                    and retries < AUTO_RETRIES):
+            # 比赛期间无人干预：只要链路异常就持续按退避安排自动重连，绝不因次数用尽永久停死。
+            if link and link_problem is not None and retry_at is None:
                 retry_at = now + retry_gap
-            if (link_problem and link and retry_at is not None and now >= retry_at
-                    and retries < AUTO_RETRIES):
+            if link_problem and link and retry_at is not None and now >= retry_at:
                 retry_at = None
                 retries += 1
                 open_failed = ("could not open port" in link_problem
@@ -1370,10 +1584,13 @@ def run(args, calib, drive):
                 # 说明这个 COM 口背后没有可用设备（典型是空占位端口），
                 # 换端口比对着它反复写更有意义，退避同样翻倍。
                 write_failed = "Write timeout" in link_problem or "串口写入" in link_problem
-                retry_gap = (min(RETRY_BACKOFF_MAX_S, retry_gap * 2)
-                             if open_failed or write_failed else AUTO_RETRY_S)
-                print(f"自动重连底盘 {link.port}（第 {retries}/{AUTO_RETRIES} 次）…", flush=True)
-                diagnostics.add(now, f"自动重连底盘（第 {retries}/{AUTO_RETRIES} 次）",
+                if open_failed or write_failed:
+                    retry_gap = min(RETRY_BACKOFF_MAX_S, retry_gap * 2)
+                else:
+                    retry_gap = (min(RETRY_BACKOFF_MAX_S, AUTO_RETRY_S * 2)
+                                 if retries >= AUTO_RETRIES else AUTO_RETRY_S)
+                print(f"自动重连底盘 {link.port}（第 {retries} 次）…", flush=True)
+                diagnostics.add(now, f"自动重连底盘（第 {retries} 次）",
                                 scene, detail=link_problem)
                 link.close()
                 previous = link.port
@@ -1391,25 +1608,20 @@ def run(args, calib, drive):
                 link_connect_deadline = clock() + link.connect_timeout_s
                 link_problem = None
                 link_detail = "等待底盘握手。"
-            if link_problem and link and retries >= AUTO_RETRIES:
-                link_detail = f"{link_detail}自动重连已用尽，按 R 继续。"
             if not valid:
                 stable = 0
             usable = valid and now - scene["stamp"] < MAX_AGE - STREAM_RESERVE
             ready = usable and stable >= STABLE_FRAMES and (
                 link is None or not link_problem and link.ready and not link.busy
                 and not link_rearming)
-            # 比赛期间无人干预：暂停后条件自行恢复就自己继续，不再等人工按空格。
-            # auto_resumes 防止「恢复→再掉→再恢复」无限抖动；连跑满 3 秒才清零。
+            # 比赛期间无人干预：暂停后条件自行恢复就始终自动继续，绝不因次数用尽永久停死。
+            # 连跑满 3 秒清零抖动计数；连续抖动超过 AUTO_RETRIES 次时延长沉降退避，而非停机。
             if running and started is not None and now - resumed_at > 3.:
                 auto_resumes = 0
-            exhausted = auto_resumes >= AUTO_RETRIES
-            # 沉降计时从「刚暂停」开始算，而不是等底盘就绪后才开始：
-            # 停车后的冷却（1.05 s）本来就保证车已停稳，两者可以重叠，
-            # 否则每次恢复都要多等 0.5 s，一局抖动几次就吃掉几秒。
-            if paused and not exhausted:
+            if paused:
+                delay = AUTO_RESUME_BACKOFF_S if auto_resumes >= AUTO_RETRIES else AUTO_RESUME_DELAY_S
                 if resume_at is None:
-                    resume_at = now + AUTO_RESUME_DELAY_S
+                    resume_at = now + delay
                 if ready and now >= resume_at and started + duration > now:
                     resume_at = None
                     paused = False
@@ -1419,7 +1631,7 @@ def run(args, calib, drive):
                     policy.start_time = started      # 原 90 秒计时继续，不重置
                     lost = now - paused_at
                     paused_total += lost
-                    message = (f"自动恢复（第 {auto_resumes}/{AUTO_RETRIES} 次）· 沿用 "
+                    message = (f"自动恢复（第 {auto_resumes} 次）· 沿用 "
                                f"{policy.stage} 阶段，按当前位姿重新选路，原计时继续")
                     print(f"{message}。本次暂停 {lost:.2f} s"
                           f"（估算下限 {PAUSE_COST_S:.2f} s），累计暂停 {paused_total:.1f} s", flush=True)
@@ -1428,15 +1640,10 @@ def run(args, calib, drive):
                                            f"共 {pause_count} 次")
                     running = True
                     set_state(TaskState.STARTING, "自动恢复，等新帧递出指令", scene)
-            elif not paused:
+            else:
                 resume_at = None
-            elif exhausted and paused and not exhausted_notice:
-                # 每个「用尽」周期只提示一次，避免每帧重复刷屏。
-                exhausted_notice = True
-                message = f"自动恢复已用尽（{AUTO_RETRIES} 次）：按空格手动恢复，原计时继续。"
-                print(message, flush=True)
-                diagnostics.add(now, message, scene, rejected=vision.rejected_label)
             command = None
+            duty = None
             opening_leg = None
             motion_label = ""
             if not running:
@@ -1479,7 +1686,7 @@ def run(args, calib, drive):
                     if not paused:
                         set_state(TaskState.READY, "条件齐备，等空格", scene)
                 elif link_problem:
-                    retry_hint = "auto retry" if retries < AUTO_RETRIES and retry_at is not None else "R reconnect"
+                    retry_hint = "auto retry" if retry_at is not None else "R reconnect"
                     label = f"{chassis_wait_label(link.port, link_problem)} | {retry_hint}"
                     if not paused:
                         set_state(TaskState.WAITING, f"底盘异常：{link_problem}", scene)
@@ -1501,130 +1708,132 @@ def run(args, calib, drive):
                 route = policy.route if getattr(policy, 'stage', None) == 'opening' else None
                 if route is not None:
                     opening_leg = route.legs[policy.leg_index]
-                duty = policy.step(now)
-                if link:
-                    command = duty
-                    short = policy.short_motion
-                    wall_pulse = getattr(policy, 'wall_pulse', False) is True
-                    horizon = WALL_HORIZON_S if wall_pulse else (SHORT_HORIZON_S if short else MOTION_HORIZON_S)
-                    after_plan = clock()
-                    turn_cutoff = getattr(policy, 'turn_pulse_until', None) if wall_pulse else None
-                    if not isinstance(turn_cutoff, (int, float)):
-                        turn_cutoff = None
-                    end = motion_deadline(scene, after_plan, started, duration, short=short, wall_pulse=wall_pulse,
-                                          turn_cutoff=turn_cutoff)
-                    if holding_scene:
-                        end = min(end, scene["stamp"] + MAX_AGE)
-                    active_outputs = set(link.stream_outputs)
-                    if queued_output is not None:
-                        active_outputs.add(queued_output)
-                    active_horizon = queued_horizon
-                    changing_to_short = bool(active_outputs) and horizon < active_horizon
-                    frame_ready = (not camera.error and not vision.error
-                                   and after_plan + STREAM_RESERVE < end and fresh(scene, after_plan)
-                                   and scene["home_side"] == vision.home_side)
-                    allowed = (frame_ready and any(command) and not changing_to_short
-                               and policy.safe(estimate_motion(command), after_plan, horizon=horizon)
-                               and all(policy.safe(estimate_motion(output), after_plan,
-                                                   horizon=active_horizon) for output in active_outputs))
-                    if not allowed:
-                        if not frame_ready:
-                            motion_label = " | HOLD: frame timing"
-                        elif not any(command):
-                            motion_label = " | HOLD: policy stop"
-                        elif changing_to_short:
-                            motion_label = " | HOLD: switching to short drive"
-                        else:
-                            motion_label = " | HOLD: motion safety"
-                        if active_outputs:
-                            # 策略周期性重判的 HOLD：已经停稳时不必重复发 STOP。
-                            # 这里允许去重，是因为车本来就该停；键盘松键、
-                            # 暂停、收尾那些一次性停车仍走默认（必须真发）。
-                            link.stop(dedupe=True)
-                            queued_output = None
-                            queued_horizon = MOTION_HORIZON_S
-                    elif vision.display_latest is not snapshot:
-                        motion_label = " | WAIT: new scene"
-                    elif (short and scene["stamp"] == last_short_frame
-                          and after_plan - scene["stamp"] > SHORT_REUSE_AGE_S):
-                        # 短驱动（贴墙、微调、接近航点）要求「有新画面确认净空」。
-                        #
-                        # 旧实现要求**必须是全新帧**（stamp 严格变化），而实测
-                        # `frame_age_ms` 平均 172 ms、20% 超过 200 ms，画面根本
-                        # 跟不上：一局 52 次 `short drive needs new frame`，
-                        # 每次都要么空等、要么被策略判 HOLD 发 STOP，形成
-                        # 「停一下、动一下」的抖动（45 条 STOP / 34 次紧跟 STREAM），
-                        # 把蓝牙往返量抬高三成以上，最终断连。
-                        #
-                        # 现在只在**画面确实太旧**（超过 `SHORT_REUSE_AGE_S`）时才等
-                        # 新帧；同一帧还够新就允许继续用它确认。净空判据本身没有
-                        # 放宽（仍由 `policy.safe` 检查），只是不再要求每 150 ms
-                        # 必须换帧——那在 172 ms 的平均延迟下根本做不到。
-                        motion_label = " | WAIT: short drive needs new frame"
-                    else:
-                        try:
-                            accepted = link.stream(*command, valid_until=end)
-                        except ValueError as error:
-                            # 策略给出越界目标（非整数、超限、轮占空比不足）属于
-                            # 本帧指令问题，降级为 HOLD 等下一帧重新规划；不能让它
-                            # 冒到顶层异常把整局结束。若车仍在执行旧指令则同步停车。
-                            accepted = False
-                            motion_label = " | HOLD: invalid target"
+                if link_rearming:
+                    queued_output = None
+                    queued_horizon = MOTION_HORIZON_S
+                    slip_note, slip_output = '', None
+                    motion_label = " | WAIT: chassis rearm"
+                else:
+                    duty = policy.step(now)
+                    if link:
+                        command = duty
+                        short = policy.short_motion
+                        wall_pulse = getattr(policy, 'wall_pulse', False) is True
+                        horizon = WALL_HORIZON_S if wall_pulse else (SHORT_HORIZON_S if short else MOTION_HORIZON_S)
+                        after_plan = clock()
+                        turn_cutoff = (getattr(policy, 'turn_pulse_until', None) if wall_pulse
+                                       else getattr(policy, 'edge_turn_cutoff', None))
+                        if not isinstance(turn_cutoff, (int, float)):
+                            turn_cutoff = None
+                        end = motion_deadline(scene, after_plan, started, duration, short=short, wall_pulse=wall_pulse,
+                                              turn_cutoff=turn_cutoff)
+                        if holding_scene:
+                            end = min(end, scene["stamp"] + MAX_AGE)
+                        active_outputs = set(link.stream_outputs)
+                        if queued_output is not None:
+                            active_outputs.add(queued_output)
+                        active_horizon = queued_horizon
+                        # 普通行驶切到常规短驱动（靠近航点/微调）时，只要新旧指令均通过
+                        # policy.safe() 净空校验就直接覆盖目标，不先发 STOP 刹停导致一卡一卡；
+                        # 仅切进最后贴墙微脉冲（wall_pulse）时才先停稳再点动。
+                        changing_to_short = bool(active_outputs) and wall_pulse and horizon < active_horizon
+                        frame_ready = (not camera.error and not vision.error
+                                       and after_plan + STREAM_RESERVE < end and fresh(scene, after_plan)
+                                       and scene["home_side"] == vision.home_side)
+                        allowed = (frame_ready and any(command) and not changing_to_short
+                                   and policy.safe(estimate_motion(command), after_plan, horizon=horizon)
+                                   and all(policy.safe(estimate_motion(output), after_plan,
+                                                       horizon=active_horizon) for output in active_outputs))
+                        if not allowed:
+                            if not frame_ready:
+                                motion_label = " | HOLD: frame timing"
+                            elif not any(command):
+                                motion_label = " | HOLD: policy stop"
+                            elif changing_to_short:
+                                motion_label = " | HOLD: switching to short drive"
+                            else:
+                                motion_label = " | HOLD: motion safety"
                             if active_outputs:
+                                # 策略周期性重判的 HOLD：已经停稳时不必重复发 STOP。
+                                # 这里允许去重，是因为车本来就该停；键盘松键、
+                                # 暂停、收尾那些一次性停车仍走默认（必须真发）。
                                 link.stop(dedupe=True)
                                 queued_output = None
                                 queued_horizon = MOTION_HORIZON_S
-                            diagnostics.add(after_plan, f"指令被拒绝 | {command} | {error}", scene)
-                            print(f"指令被拒绝，本帧按住不发 | {command} | {error}", flush=True)
-                        if accepted:
-                            queued_output = command
-                            queued_horizon = horizon
-                            if short:
-                                last_short_frame = scene["stamp"]
-                        elif not motion_label:
-                            motion_label = " | WAIT: PWM stream"
-                    # Compare each telemetry sample only against the accepted command
-                    # that was active when it arrived, and clear hints on a hold.
-                    active = queued_output if allowed and queued_output == command else None
-                    if active != slip_output:
-                        slip_note, slip_output, slip_since = '', active, after_plan
-                    sample = link.wheel_sample() if active else None
-                    if isinstance(sample, tuple) and slip_since <= sample[0] <= after_plan and after_plan - sample[0] <= .25:
-                        if sample[0] > slip_stamp:
-                            slip_stamp, speeds = sample
-                            slip_note = slip.describe(slip.update(channel_pwm(*active, link.layout), speeds, now=now))
-                    else:
-                        slip_note = ''
+                        elif vision.display_latest is not snapshot:
+                            motion_label = " | WAIT: new scene"
+                        elif (wall_pulse and scene["stamp"] == last_short_frame
+                              and after_plan - scene["stamp"] > SHORT_REUSE_AGE_S):
+                            # 仅贴墙微脉冲要求严格在 SHORT_REUSE_AGE_S 内复用同一帧；
+                            # 常规短驱动已由 fresh() (< 350 ms) 与 policy.safe() 兜底，
+                            # 不再在 250 ms 处空等断流导致频繁 lease guard STOP 顿挫。
+                            motion_label = " | WAIT: short drive needs new frame"
+                        else:
+                            try:
+                                accepted = link.stream(*command, valid_until=end)
+                            except ValueError as error:
+                                # 策略给出越界目标（非整数、超限、轮占空比不足）属于
+                                # 本帧指令问题，降级为 HOLD 等下一帧重新规划；不能让它
+                                # 冒到顶层异常把整局结束。若车仍在执行旧指令则同步停车。
+                                accepted = False
+                                motion_label = " | HOLD: invalid target"
+                                if active_outputs:
+                                    link.stop(dedupe=True)
+                                    queued_output = None
+                                    queued_horizon = MOTION_HORIZON_S
+                                diagnostics.add(after_plan, f"指令被拒绝 | {command} | {error}", scene)
+                                print(f"指令被拒绝，本帧按住不发 | {command} | {error}", flush=True)
+                            if accepted:
+                                queued_output = command
+                                queued_horizon = horizon
+                                if short:
+                                    last_short_frame = scene["stamp"]
+                            elif not motion_label:
+                                motion_label = " | WAIT: PWM stream"
+                        # Compare each telemetry sample only against the accepted command
+                        # that was active when it arrived, and clear hints on a hold.
+                        active = queued_output if allowed and queued_output == command else None
+                        if active != slip_output:
+                            slip_note, slip_output, slip_since = '', active, after_plan
+                        sample = link.wheel_sample() if active else None
+                        if isinstance(sample, tuple) and slip_since <= sample[0] <= after_plan and after_plan - sample[0] <= .25:
+                            if sample[0] > slip_stamp:
+                                slip_stamp, speeds = sample
+                                slip_note = slip.describe(slip.update(channel_pwm(*active, link.layout), speeds, now=now))
+                        else:
+                            slip_note = ''
                 # 已发出指令、预览运行中或已清空待机，都属于计时中的任务。
                 if queued_output is not None or link is None or policy.stage == 'standby':
                     set_state(TaskState.RUNNING, f"{policy.stage}/{policy.phase}", scene)
                 elif state is TaskState.STARTING:
                     state_note = motion_label.strip(" |") or "等新帧递出指令"
-                label = f"{'RUN' if link else 'PREVIEW'} | {policy.phase} | {now-started:.1f}s{motion_label}"
+                timer = (f"{max(0., duration - (now - started)):.1f}s left"
+                         if math.isfinite(duration) else f"{now-started:.1f}s")
+                count = getattr(policy, 'estimated_cargo_count', 0)
+                cargo_label = (f"cargo ~{count}/{COLLECT_TARGET}"
+                               if getattr(policy, 'stage', '') == 'collect' else f"cargo ~{count}")
+                label = f"{'RUN' if link else 'PREVIEW'} | {policy.phase} | {timer} | {cargo_label}{motion_label}"
             status = f"{policy.phase} | {policy.reason}{motion_label}" if running else label
             if running:
                 notice = f"{'自主任务' if link else '策略预览'}运行中 · {policy.reason or policy.phase}"
                 if policy.stage == 'standby':
-                    notice = f"{'自主任务' if link else '策略预览'} · 当前未见己方红块，等待红块回流"
+                    notice = f"{'自主任务' if link else '策略预览'} · 已在对方半区停车待机"
                 elif motion_label == " | HOLD: motion safety":
                     cargo = policy.blocked_by_cargo(estimate_motion(duty)) if duty else ''
                     notice += (f" · {cargo}，本帧按住不发。" if cargo
                                else " · 净空检查拦截了运动指令。")
                 elif motion_label == " | HOLD: invalid target":
                     notice += " · 策略指令越界，本帧按住不发，下一帧重新规划。"
-                elif policy.occluded_count:
-                    count = getattr(policy, 'estimated_cargo_count', policy.occluded_count)
+                elif policy.stage == 'collect' or count:
                     notice += f" · 估计车底共有 {count} 块"
                 elif getattr(policy, "carrying", False):
-                    notice += f" · {policy.carry_reason or '车底储存腔内有物块'}（场地中间禁止垂直分界线倒车）"
+                    notice += f" · {policy.carry_reason or '车底储存腔内有物块'}"
                 if slip_note:
                     notice += f" · {slip_note}"
             elif ready:
                 if paused:
                     readiness = "画面和底盘已就绪" if link else "画面已就绪"
-                    notice = (f"{readiness}。条件恢复后自动继续（也可按空格立即恢复），"
-                              f"原计时继续。" if auto_resumes < AUTO_RETRIES else
-                              f"{readiness}。自动恢复已用尽，按空格恢复，原计时继续。")
+                    notice = f"{readiness}。条件恢复后自动继续（也可按空格立即恢复），原计时继续。"
                 else:
                     notice = "可以按空格发车。" if link else "可以按空格开始策略预览。"
             else:
@@ -1677,8 +1886,9 @@ def run(args, calib, drive):
                                 WALL_HORIZON_S if policy.wall_pulse else
                                 SHORT_HORIZON_S if policy.short_motion else MOTION_HORIZON_S)
                         dx, dy = world(vx * step, vy * step, scene["robot"][2])
-                        horizon = (scene["robot"][0] + dx, scene["robot"][1] + dy,
-                                   scene["robot"][2] + wz * step)
+                        if math.hypot(dx, dy) >= .005:
+                            horizon = (scene["robot"][0] + dx, scene["robot"][1] + dy,
+                                       scene["robot"][2] + wz * step)
                     try:
                         draw_route(display, policy.route, policy.leg_index, scene["robot"],
                                    route_pixel, horizon=horizon, radius=.085 * scale)
@@ -1700,6 +1910,8 @@ def run(args, calib, drive):
                     cv2.polylines(display, [np.int32(box)], True, (255, 100, 0), 2)
             cv2.rectangle(display, (0, 0), (720, 34), (20, 20, 20), -1)
             header = visual_label if vision_problem and not link_problem else label
+            if paused and started is not None and math.isfinite(duration):
+                header = f"{max(0., duration - (now - started)):.1f}s left | {header}"
             cv2.putText(display, header, (8, 23), cv2.FONT_HERSHEY_SIMPLEX, .56, (240, 240, 240), 1)
             # Keep the detected objects visible while the action waits for its prerequisites.
             if not valid or link_problem:
@@ -1768,7 +1980,9 @@ def run(args, calib, drive):
                                    f"累计暂停 {paused_total:.1f} s（共 {pause_count} 次）")
                     else:
                         limit = (f"，{duration:.0f} 秒计时" if math.isfinite(duration) else "，不限时")
-                        stage_label = "直接逐群清扫" if start_stage == "clusters" else "从开局开始"
+                        stage_label = {"collect": f"车底估计达到 {COLLECT_TARGET} 块后推块",
+                                       "clusters": "直接逐群清扫",
+                                       "opening": "从旧开局横推开始"}.get(start_stage, start_stage)
                         message = f"{mode}开始，己方为{color}{limit}，{stage_label}"
                     set_state(TaskState.STARTING, "已获准出发，等新帧递出指令", scene)
                 else:
@@ -1831,10 +2045,12 @@ def build_parser() -> argparse.ArgumentParser:
                         default=HERE / "models" / "red_block.onnx")
     parser.add_argument("--onnx-device", choices=("auto", "gpu", "cpu"), default="auto",
                         help="ONNX 推理后端；auto 有 CUDA 就用 GPU")
-    parser.add_argument("--duration", type=float, default=0.,
-                        help="比赛限时秒数；0 表示不限时（默认，按 Q / Esc 手动结束）")
-    parser.add_argument("--start-stage", choices=("opening", "clusters"), default="opening",
-                        help="opening 从开局开始，clusters 直接按当前画面逐群清扫")
+    parser.add_argument("--duration", type=float, default=DURATION,
+                        help="比赛默认 90 秒，调试时可传 0 不限时")
+    parser.add_argument("--start-stage", choices=("collect", "opening", "clusters"), default="collect",
+                        help=f"collect 车底估计达到 {COLLECT_TARGET} 块后推块（默认），clusters 直接逐群清扫，opening 旧开局横推")
+    parser.add_argument("--tag-height-mm", type=float, default=DEFAULT_TAG_HEIGHT_MM,
+                        help=f"车顶 Tag 离地高度（毫米，默认 {DEFAULT_TAG_HEIGHT_MM:.0f}；传 0 改用 Tag 投影放大率自动估算）")
     parser.add_argument("--record", type=Path, default=None,
                         help="把带路线叠加的画面按 0.4 s 一帧存成 jpg（默认关闭）；"
                              "传目录则在其下建 frames/，同时写 index.json 记录每帧的"

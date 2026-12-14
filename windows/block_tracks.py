@@ -32,7 +32,7 @@ Block = tuple
 class StabilizerConfig:
     merge_m: float = 0.012          # centres closer than this are one block
     gate_m: float = 0.030           # association gate between frames
-    confirm_hits: int = 2           # frames a new block must appear in
+    confirm_hits: int = 3           # frames a new block must appear in
     drop_misses: int = 3            # frames a block may be missing before removal
     position_alpha: float = 0.45    # weight of the new measurement
     own_alpha: float = 0.34         # weight of the new own/enemy vote
@@ -90,8 +90,8 @@ class BlockStabilizer:
             track = self.tracks[best_index]
             track.x += config.position_alpha * (x - track.x)
             track.y += config.position_alpha * (y - track.y)
-            track.hx = max(track.hx, hx)
-            track.hy = max(track.hy, hy)
+            track.hx += config.position_alpha * (hx - track.hx)
+            track.hy += config.position_alpha * (hy - track.hy)
             track.own += config.own_alpha * ((1.0 if own else 0.0) - track.own)
             track.hits += 1
             track.misses = 0

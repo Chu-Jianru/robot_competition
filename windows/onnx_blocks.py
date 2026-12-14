@@ -10,15 +10,34 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import cv2
 import numpy as np
 
 from detect_onnx import (decode, ensure_runtime_paths, letterbox, nms,
                          restore, to_input, xywh_to_xyxy)
+from field_vision import HSV
+
+LOW_CONF_RESCUE = 0.14
+LOW_CONF_RED_FRACTION = 0.15
+
+
+def has_red_pixels(image: np.ndarray, x1: float, y1: float, x2: float, y2: float,
+                   *, min_fraction: float = LOW_CONF_RED_FRACTION) -> bool:
+    """Verify a borderline ONNX box actually contains genuine red-block pixels."""
+    h, w = image.shape[:2]
+    ix1, iy1 = max(0, int(x1)), max(0, int(y1))
+    ix2, iy2 = min(w, int(np.ceil(x2))), min(h, int(np.ceil(y2)))
+    if ix2 <= ix1 or iy2 <= iy1:
+        return False
+    crop = image[iy1:iy2, ix1:ix2]
+    hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
+    mask = cv2.bitwise_or(cv2.inRange(hsv, *HSV["red_lo"]), cv2.inRange(hsv, *HSV["red_hi"]))
+    return float(cv2.countNonZero(mask)) / float(mask.size) >= min_fraction
 
 
 class OnnxBlockDetector:
     def __init__(self, model_path, imgsz=(1280, 960), conf: float = 0.25,
-                 iou: float = 0.5, device: str = "auto"):
+                 iou: float = 0.5, device: str = "auto", low_conf: float = LOW_CONF_RESCUE):
         ensure_runtime_paths()
         try:
             import onnxruntime  # noqa: F401
@@ -34,6 +53,7 @@ class OnnxBlockDetector:
         self.input_name = self.session.get_inputs()[0].name
         self.imgsz = (int(imgsz[0]), int(imgsz[1]))
         self.conf, self.iou = float(conf), float(iou)
+        self.low_conf = min(self.conf, float(low_conf))
         active = self.session.get_providers()
         self.provider = active[0] if active else "unknown"
         if device == "gpu" and "CUDAExecutionProvider" not in active:
@@ -48,13 +68,19 @@ class OnnxBlockDetector:
             return []
         padded, ratio, pad = letterbox(image, self.imgsz)
         output = self.session.run(None, {self.input_name: to_input(padded)})[0]
-        boxes, scores = decode(output, self.conf)
+        boxes, scores = decode(output, self.low_conf)
         if len(boxes) == 0:
             return []
         boxes = xywh_to_xyxy(restore(boxes, ratio, pad))
         picked = nms(boxes, scores, self.iou)
+        # 贴墙/暗影角落的红块置信度常在 0.15–0.25 附近抖动导致闪烁；
+        # 仅当低置信度候选框内确实有明显红色像素时才挽回，不引入暗影误检。
+        verified = [
+            index for index in picked
+            if scores[index] >= self.conf or has_red_pixels(image, *boxes[index])
+        ]
         height, width = image.shape[:2]
-        return boxes_to_detections(boxes, scores, picked, width, height)
+        return boxes_to_detections(boxes, scores, verified, width, height)
 
 
 def boxes_to_detections(boxes, scores, picked, width: int, height: int):

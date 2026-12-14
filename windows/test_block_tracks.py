@@ -32,11 +32,20 @@ class ConfirmationTest(unittest.TestCase):
         stabilizer = BlockStabilizer()
         self.assertEqual(len(stabilizer.update([block(0.0), block(0.2)])), 2)
 
-    def test_second_frame_confirms_the_block(self):
+    def test_two_frame_ghost_is_not_reported(self):
+        stabilizer = BlockStabilizer()
+        stabilizer.update([block(0.0)])                      # cold start accepts
+        self.assertEqual(len(stabilizer.update([block(0.0), block(0.3)])), 1)
+        self.assertEqual(len(stabilizer.update([block(0.0), block(0.3)])), 1)
+        self.assertEqual(len(stabilizer.update([block(0.0)])), 1)
+
+    def test_third_frame_confirms_new_block(self):
         stabilizer = BlockStabilizer()
         stabilizer.update([block(0.0)])
-        result = stabilizer.update([block(0.001)])
-        self.assertEqual(len(result), 1)
+        self.assertEqual(len(stabilizer.update([block(0.0), block(0.3)])), 1)
+        self.assertEqual(len(stabilizer.update([block(0.0), block(0.3)])), 1)
+        result = stabilizer.update([block(0.0), block(0.301)])
+        self.assertEqual(len(result), 2)
 
 
 class GapTest(unittest.TestCase):
@@ -91,6 +100,15 @@ class RobustnessTest(unittest.TestCase):
             result = stabilizer.update([block(-0.2)])
         self.assertEqual(len(result), 2)   # the missing one is still bridged
         self.assertAlmostEqual(sorted(b[0] for b in result)[0], -0.2, delta=0.01)
+
+    def test_single_bloated_frame_does_not_permanently_inflate_block_size(self):
+        stabilizer = BlockStabilizer(StabilizerConfig(confirm_hits=1))
+        stabilizer.update([block(0.0, hx=0.010, hy=0.010)])
+        stabilizer.update([block(0.0, hx=0.045, hy=0.045)])
+        for _ in range(5):
+            result = stabilizer.update([block(0.0, hx=0.010, hy=0.010)])
+        self.assertLess(result[0][2], 0.014)
+        self.assertLess(result[0][3], 0.014)
 
 
 if __name__ == "__main__":

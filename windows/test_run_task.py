@@ -11,6 +11,7 @@ from unittest.mock import Mock, patch
 import cv2
 import numpy as np
 
+from block_tracks import BlockStabilizer
 from chassis_link import (CHASSIS_CAPS, FULL_PWM_STREAM_CAPS, STREAM_CAPS, STREAM_SEND_MARGIN_S,
                           ChassisLink, SlipMonitor, channel_pwm)
 from calibrate_drive import (ObstacleGate, Pose, fit_gains, measure_drive, motion_fits, obstacles_near_car,
@@ -21,8 +22,8 @@ from run_task import (AUTO_RETRIES, MIN_STREAM_SPAN_S, RECORD_MAX_FRAMES, DriveC
                       ROUTE_COLORS, SHORT_REUSE_AGE_S, SweepPolicy,
                       TaskDiagnostics, TaskState, VisionWorker, arrow_head, build_parser, can_start, chassis_wait_label,
                       dashed_line, draw_route, field_to_display, fresh, latest_scene, make_recorder,
-                      motion_deadline, observe, overlapping_boxes, port_candidates, run, smooth_path,
-                      window_title)
+                      motion_deadline, observe, overlapping_boxes, port_candidates, pose_changed_too_fast, run,
+                      smooth_path, window_title)
 from sweep_policy import SHORT_LEASE_S, Leg, Route
 from tag_detector import TAG_ID, TAG_OVERLAY_COLOR
 from test_chassis_link import FakeFirmware
@@ -326,6 +327,115 @@ class TaskSceneTest(unittest.TestCase):
                     self.assertAlmostEqual(abs(scene['robot'][0]), FENCE_INNER)
                     self.assertAlmostEqual(abs(scene['robot'][1] + scene['seam_bias']), FENCE_INNER)
                     self.assertGreater(abs(scene['tag_pose_mm'][0] - 600.), 660.)
+
+    def test_camera_position_recovers_side_end_corner_and_overhead_placements(self):
+        """相机架在侧边、两端、四角或正上方时，四角单应性都能准确反推 3D 机位。"""
+        w, h, focal = 960, 1280, 1150.
+        K = np.array([[focal, 0., w / 2], [0., focal, h / 2], [0., 0., 1.]], dtype=np.float64)
+        world_corners = np.array([[-.6, .6, 0.], [.6, .6, 0.], [.6, -.6, 0.], [-.6, -.6, 0.]])
+        placements = (
+            ("west_side", (-.90, .0, 1.65)),
+            ("east_side", (.92, -.05, 1.60)),
+            ("south_end", (.02, -.95, 1.65)),
+            ("north_end", (-.04, .90, 1.65)),
+            ("nw_corner", (-.80, .80, 1.60)),
+            ("overhead", (.0, .0, 1.70)),
+        )
+        for name, c_true in placements:
+            with self.subTest(placement=name):
+                cam = np.array(c_true, dtype=np.float64)
+                z_cam = -cam / np.linalg.norm(cam)
+                up_hint = np.array([0., 1., 0.]) if abs(z_cam[1]) < .9 else np.array([1., 0., 0.])
+                x_cam = np.cross(up_hint, z_cam)
+                x_cam /= np.linalg.norm(x_cam)
+                y_cam = np.cross(z_cam, x_cam)
+                rot = np.vstack([x_cam, y_cam, z_cam])
+                t_vec = -rot @ cam
+                img_corners = np.array(
+                    [(K @ (rot @ p + t_vec))[:2] / (K @ (rot @ p + t_vec))[2] for p in world_corners],
+                    dtype=np.float32,
+                )
+                calib = FieldCalibration(img_corners, source_size=(w, h))
+                est = calib.camera_position()
+                self.assertIsNotNone(est)
+                self.assertAlmostEqual(est[0], c_true[0], delta=.05)
+                self.assertAlmostEqual(est[1], c_true[1], delta=.05)
+                if name != "overhead":
+                    self.assertAlmostEqual(est[2], c_true[2], delta=.08)
+
+    def test_parallax_correction_aligns_robot_and_far_edge_block_from_any_camera_side(self):
+        """相机架在任意一侧时，对面场边车顶 Tag 自动压回地面坐标并与红块对齐。"""
+        from pose_tag import TagPose
+        from run_task import tag_ground_position
+        w, h, focal = 960, 1280, 1150.
+        K = np.array([[focal, 0., w / 2], [0., focal, h / 2], [0., 0., 1.]], dtype=np.float64)
+        world_corners = np.array([[-.6, .6, 0.], [.6, .6, 0.], [.6, -.6, 0.], [-.6, -.6, 0.]])
+        world_2d = world_corners[:, :2].astype(np.float32)
+        tag_h = .160
+        cases = (
+            ("west_cam_east_edge", (-.88, .0, 1.68), (.50, -.18)),
+            ("east_cam_west_edge", (.90, .05, 1.60), (-.48, -.22)),
+            ("south_cam_north_edge", (.0, -.92, 1.65), (.15, .48)),
+            ("ne_cam_sw_edge", (.82, .82, 1.60), (-.46, -.46)),
+        )
+        for name, c_true, true_xy in cases:
+            with self.subTest(case=name):
+                cam = np.array(c_true, dtype=np.float64)
+                z_cam = -cam / np.linalg.norm(cam)
+                up_hint = np.array([0., 1., 0.]) if abs(z_cam[1]) < .9 else np.array([1., 0., 0.])
+                x_cam = np.cross(up_hint, z_cam)
+                x_cam /= np.linalg.norm(x_cam)
+                y_cam = np.cross(z_cam, x_cam)
+                rot = np.vstack([x_cam, y_cam, z_cam])
+                t_vec = -rot @ cam
+                img_corners = np.array(
+                    [(K @ (rot @ p + t_vec))[:2] / (K @ (rot @ p + t_vec))[2] for p in world_corners],
+                    dtype=np.float32,
+                )
+                calib = FieldCalibration(img_corners, source_size=(w, h))
+                to_world = cv2.getPerspectiveTransform(img_corners, world_2d).astype(np.float64)
+                tx, ty = true_xy
+                sq = np.array([[tx - .025, ty + .025, tag_h], [tx + .025, ty + .025, tag_h],
+                               [tx + .025, ty - .025, tag_h], [tx - .025, ty - .025, tag_h]])
+                img_sq = np.array([(K @ (rot @ p + t_vec))[:2] / (K @ (rot @ p + t_vec))[2] for p in sq],
+                                  dtype=np.float32)
+                ground_sq = cv2.perspectiveTransform(img_sq.reshape(1, -1, 2), to_world)[0]
+                side_mm = float(np.mean([np.linalg.norm(ground_sq[i] - ground_sq[(i + 1) % 4])
+                                         for i in range(4)])) * 1000.
+                proj_x, proj_y = ground_sq.mean(axis=0)
+                # 未校正前视差超过 100 mm，足以让红块漏出 67 mm 轮间通道。
+                self.assertGreater(math.hypot(proj_x - tx, proj_y - ty), .10)
+                pose = TagPose(
+                    x_mm=(proj_x + .6) * 1000.,
+                    y_mm=(proj_y + .6) * 1000.,
+                    heading_deg=90.,
+                    side_mm=side_mm,
+                    tag_id=TAG_ID,
+                    center_px=(0., 0.),
+                )
+                robot, _ = tag_ground_position(pose, calib, 0., 50.)
+                self.assertIsNotNone(robot)
+                # 自动视差校正后误差回到毫米级（< 5 mm）。
+                self.assertLess(math.hypot(robot[0] - tx, robot[1] - ty), .005)
+                # 显式传入真实高度同样精确。
+                robot_fixed, _ = tag_ground_position(pose, calib, 0., 50., tag_height_mm=tag_h * 1000.)
+                self.assertIsNotNone(robot_fixed)
+                self.assertLess(math.hypot(robot_fixed[0] - tx, robot_fixed[1] - ty), .005)
+
+    def test_parallax_smooths_tag_side_with_median_history(self):
+        """单帧 Tag 边长偶发抖动时，用多帧中位值抑制视差校正抖动。"""
+        from run_task import parallax_ratio
+        cam = (-.88, 0., 1.68)
+        # 无抖动基准：55.3 mm -> ratio ≈ 0.0958
+        base = parallax_ratio(55.3, 50., cam)
+        self.assertAlmostEqual(base, 1. - 50. / 55.3, places=5)
+        # 显式指定高度优先于边长估计；CLI 默认 150 mm，传 0 回退自动估算。
+        fixed = parallax_ratio(58.0, 50., cam, tag_height_mm=150.)
+        self.assertAlmostEqual(fixed, 0.150 / 1.68, places=5)
+        self.assertAlmostEqual(parallax_ratio(55.3, 50., cam, tag_height_mm=0.), base, places=5)
+        self.assertEqual(build_parser().parse_args([]).tag_height_mm, 150.0)
+        # 平面合成测试（side_mm == 50.0）不引入虚假视差偏移。
+        self.assertEqual(parallax_ratio(50.0, 50., cam), 0.0)
 
     def test_tag_outline_and_arrow_follow_the_decoded_tag_for_either_home_side(self):
         for sign, side in ((-1, "blue"), (1, "yellow")):
@@ -661,26 +771,32 @@ class TaskSceneTest(unittest.TestCase):
                     self.assertEqual([item[4] for item in scene["blocks"]], [True] * len(adjacent))
                     self.assertEqual(stats["wheel_dropped"], len(wheels))
 
-    def test_parallax_wall_block_beyond_sampling_radius_does_not_crash_and_keeps_ownership(self):
-        # 贴西墙视差块：中心落在场地外侧 35 px（仍在 BLOCK_EDGE_TOLERANCE_MM=80 mm 内，
-        # 但大于约 16 px 取样半径）。放宽 EDGE_BLEED_PX 模拟高视差块到达归属取样逻辑，
-        # 确认不会触发负维度 ValueError，且能正确依据最近内侧地面颜色判断归属。
-        inverse = np.linalg.inv(self.calib.homography())
-        home_box = np.float32([[-43, 692], [-27, 692], [-27, 708], [-43, 708]])
-        enemy_box = np.float32([[-43, 252], [-27, 252], [-27, 268], [-43, 268]])
+    def test_retains_wall_blocks_on_both_halves_and_rejects_outside_candidates(self):
+        image = cv2.copyMakeBorder(self.image, 0, 0, 60, 60, cv2.BORDER_CONSTANT)
+        calib = FieldCalibration(self.calib.corners + (60, 0), source_size=(1120, 1000))
+        # The right inner wall is inset from the surveyed rectangle.
+        image[20:980, 1010:1040] = (75, 62, 58)
         detections = []
-        for box in (home_box, enemy_box):
-            raw = cv2.perspectiveTransform(box.reshape(1, 4, 2), inverse)[0]
-            detections.append(dict(center_px=raw.mean(axis=0), contour_px=raw))
+        for x0, y0, x1, y1 in (
+            (51, 360, 71, 374),      # Left yellow block projects wholly beyond the survey edge.
+            (1007, 620, 1025, 636),  # Right blue block straddles the fitted inner wall.
+            (1022, 674, 1036, 690),  # Close centre but no contour within reach of the floor.
+            (28, 426, 82, 442),     # Contour reaches the floor but centre is far outside.
+        ):
+            image[y0:y1, x0:x1] = (0, 0, 220)
+            contour = np.float32([[x0, y0], [x1, y0], [x1, y1], [x0, y1]])
+            detections.append(dict(center_px=contour.mean(axis=0), contour_px=contour))
         detector = SimpleNamespace(detect=lambda _: detections)
-        with patch("run_task.EDGE_BLEED_PX", 64):
-            scene, _, reason = observe(self.image, self.calib, 4., detector=detector,
-                                       detect_obstacles=False)
+
+        scene, _, reason = observe(image, calib, 4., detector=detector, home_side="yellow",
+                                    detect_obstacles=False)
         self.assertTrue(scene["valid"], reason)
         self.assertEqual(len(scene["blocks"]), 2)
-        by_y = sorted(scene["blocks"], key=lambda item: item[1])
-        self.assertTrue(by_y[0][4])
-        self.assertFalse(by_y[1][4])
+        opponent, own = sorted(scene["blocks"], key=lambda block: block[0])
+        self.assertLess(opponent[0], -.55)
+        self.assertFalse(opponent[4])
+        self.assertGreater(own[0], .55)
+        self.assertTrue(own[4])
 
     def test_opponent_red_wheel_is_filtered_but_nearby_ground_block_is_kept(self):
         self.image[265:350, 655:765] = (36, 40, 44)
@@ -747,6 +863,125 @@ class TaskSceneTest(unittest.TestCase):
         scene, _, reason = observe(self.image, self.calib, 4., detector=detector)
         self.assertTrue(scene["valid"], reason)
         self.assertEqual(len(scene["blocks"]), 0, '轮子被当成红块计入了')
+
+    def test_parallax_wheel_mask_drops_both_sides_at_far_edge_and_keeps_push_zone_blocks(self):
+        """倾斜机位下，对侧边远端车辆左右四轮应随 3D 视差整体屏蔽，同时不误伤刷前/吸口真红块。"""
+        w, h, focal = 960, 1280, 1150.
+        K = np.array([[focal, 0., w / 2], [0., focal, h / 2], [0., 0., 1.]], dtype=np.float64)
+        world_corners = np.array([[-.6, .6, 0.], [.6, .6, 0.], [.6, -.6, 0.], [-.6, -.6, 0.]])
+        cam = np.array([-.78, .07, 1.58], dtype=np.float64)
+        z_cam = -cam / np.linalg.norm(cam)
+        x_cam = np.cross(np.array([0., 1., 0.]), z_cam)
+        x_cam /= np.linalg.norm(x_cam)
+        y_cam = np.cross(z_cam, x_cam)
+        rot = np.vstack([x_cam, y_cam, z_cam])
+        t_vec = -rot @ cam
+
+        def proj(pt3):
+            p = K @ (rot @ np.asarray(pt3, dtype=np.float64) + t_vec)
+            return p[:2] / p[2]
+
+        img_corners = np.array([proj(p) for p in world_corners], dtype=np.float32)
+        calib = FieldCalibration(img_corners, source_size=(w, h))
+        canonical = np.zeros((calib.size, calib.size, 3), np.uint8)
+        canonical[:calib.size // 2, :] = (10, 230, 240)
+        canonical[calib.size // 2:, :] = (230, 50, 30)
+        to_source = np.linalg.inv(calib.homography())
+
+        dictionary = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50)
+        marker = cv2.aruco.generateImageMarker(dictionary, TAG_ID, 40)
+        tag_tile = np.full((64, 64, 3), 255, np.uint8)
+        tag_tile[12:52, 12:52] = marker[:, :, None]
+        tag_h = .150
+        tx, ty = .40, -.10
+        # 车顶白色 Tag 底板（80 mm 见方，内含 50 mm ArUco）。
+        board_pts = np.array([[tx - .040, ty + .040, tag_h], [tx + .040, ty + .040, tag_h],
+                              [tx + .040, ty - .040, tag_h], [tx - .040, ty - .040, tag_h]])
+        board_img = np.array([proj(p) for p in board_pts], dtype=np.float32)
+        tile_src = np.float32([[0, 0], [64, 0], [64, 64], [0, 64]])
+
+        for heading_name, yaw in (("north", math.pi / 2), ("south", -math.pi / 2)):
+            with self.subTest(heading=heading_name):
+                img = cv2.warpPerspective(canonical, to_source, (w, h))
+                tile = tag_tile if yaw > 0 else cv2.rotate(tag_tile, cv2.ROTATE_180)
+                cv2.warpPerspective(tile, cv2.getPerspectiveTransform(tile_src, board_img), (w, h),
+                                   dst=img, borderMode=cv2.BORDER_TRANSPARENT)
+                c, s = math.cos(yaw), math.sin(yaw)
+
+                def box_at(forward, left, z_m, half_m=.010):
+                    corners = []
+                    for df, dl in ((half_m, half_m), (half_m, -half_m),
+                                   (-half_m, -half_m), (-half_m, half_m)):
+                        wx = tx + (forward + df) * c - (left + dl) * s
+                        wy = ty + (forward + df) * s + (left + dl) * c
+                        corners.append(proj((wx, wy, z_m)))
+                    contour = np.float32(corners)
+                    return {"center_px": contour.mean(axis=0), "contour_px": contour}
+
+                wheel_blobs = [
+                    box_at(-.015, .092, .030, .012),
+                    box_at(-.115, .092, .030, .012),
+                    box_at(-.015, -.068, .030, .012),
+                    box_at(-.115, -.068, .030, .012),
+                ]
+                real_blocks = [
+                    box_at(.085, .005, .010),     # 刷子前方真块
+                    box_at(.020, .008, .010),     # 前吸口内侧真块
+                    box_at(-.080, .180, .010),    # 轮外侧真实红块（避开 3D 车轮投影阴影）
+                ]
+                stats = {}
+                detector = SimpleNamespace(detect=lambda _: wheel_blobs + real_blocks)
+                scene, _, reason = observe(img, calib, 4., stats=stats, detector=detector,
+                                           detect_obstacles=False, tag_height_mm=150.)
+                self.assertTrue(scene["valid"], reason)
+                self.assertEqual(stats["wheel_dropped"], len(wheel_blobs))
+                self.assertEqual(len(scene["blocks"]), len(real_blocks))
+
+    def test_worker_preview_draws_only_three_frame_confirmed_blocks(self):
+        """开启跟踪时，识别窗口也同步只绘制三帧及以上确认后的红块框。"""
+        a = np.float32([[496, 370], [516, 370], [516, 390], [496, 390]])
+        b = np.float32([[640, 610], [660, 610], [660, 630], [640, 630]])
+        det_a = dict(contour_px=a, center_px=a.mean(axis=0), score=.9)
+        det_b = dict(contour_px=b, center_px=b.mean(axis=0), score=.9)
+        per_frame = [[det_a], [det_a, det_b], [det_a, det_b], [det_a, det_b]]
+        index = [0]
+        detector = SimpleNamespace(detect=lambda _: per_frame[index[0]])
+        camera = SimpleNamespace()
+        worker = VisionWorker(camera, self.calib, 0, stabilizer=BlockStabilizer(),
+                              detector=detector, detect_obstacles=False)
+        worker.stop.wait = Mock()
+        frames = iter(enumerate(per_frame, start=1))
+
+        def get_frame():
+            seq, _ = next(frames)
+            index[0] = seq - 1
+            if seq == len(per_frame):
+                worker.stop.set()
+            return SimpleNamespace(to_ndarray=lambda **_: self.image.copy()), float(seq), seq
+
+        published = []
+        original_latest = latest_scene
+
+        def capture_latest(new, held):
+            published.append((new, worker.display_latest[1].copy()))
+            return original_latest(new, held)
+
+        camera.latest = SimpleNamespace(get=get_frame)
+        with patch("run_task.latest_scene", side_effect=capture_latest):
+            worker.run()
+
+        self.assertIsNone(worker.error)
+        self.assertEqual(len(published), 4)
+        off = round(self.calib.offset)
+        # B 的确认框中心应在 (650, 620) 周围约 ±10 px，绿色 BGR = (0, 235, 0)。
+        b_roi = slice(605 + off, 635 + off), slice(635 + off, 665 + off)
+        for frame_idx, expected_blocks, expect_b_box in ((0, 1, False), (1, 1, False),
+                                                          (2, 1, False), (3, 2, True)):
+            scene, marked = published[frame_idx]
+            self.assertEqual(len(scene["blocks"]), expected_blocks)
+            self.assertEqual(scene["red_count"], expected_blocks)
+            has_green_box = bool(np.any(np.all(marked[b_roi] == (0, 235, 0), axis=2)))
+            self.assertEqual(has_green_box, expect_b_box, f"frame {frame_idx + 1}")
 
     def test_strips_floor_coloured_reflection_and_keeps_solid_obstacles(self):
         # A bent white highlight can make a large rectangle despite being thin.
@@ -859,6 +1094,16 @@ class TaskSceneTest(unittest.TestCase):
         self.assertTrue(policy.valid)
         self.assertEqual(len(policy.pending()), 1)
 
+    def test_side_wall_lines_rotate_with_home_side(self):
+        border = np.float32([[0, 0], [952, 0], [956, 959], [12, 959]])
+        with patch("run_task.rectified_floor_border", return_value=border):
+            blue, _, _ = observe(self.image, self.calib, 4., home_side="blue")
+            yellow, _, _ = observe(self.image, self.calib, 4., home_side="yellow")
+        for (x, slope), (other_x, other_slope) in zip(blue["side_walls"], reversed(yellow["side_walls"])):
+            self.assertAlmostEqual(x, -other_x)
+            self.assertAlmostEqual(slope, other_slope)
+        self.assertLess(blue["side_walls"][0][1], 0)
+
     def test_locked_yellow_ownership_persists_after_robot_crosses(self):
         scene, _, reason = observe(self.image, self.calib, 4., home_side="yellow")
         self.assertTrue(scene["valid"], reason)
@@ -903,6 +1148,15 @@ class TaskSceneTest(unittest.TestCase):
         link = self.run_with_pwm_target(short=True, policy=policy, robot_pose=robot_pose)
         link.stream.assert_called()
         self.assertAlmostEqual(link.stream.call_args_list[0].kwargs['valid_until'], 1.09 + .105 + .04)
+
+    def test_edge_turn_does_not_extend_its_cutoff_when_reusing_a_frame(self):
+        cutoff = 1.09 + .105
+        policy = Mock(valid=True, phase="clusters_transit", reason="", route=None, short_motion=True,
+                      wall_pulse=False, edge_turn_cutoff=cutoff)
+        link = self.run_with_pwm_target(short=True, policy=policy)
+        self.assertGreaterEqual(link.stream.call_count, 2)
+        for call in link.stream.call_args_list:
+            self.assertAlmostEqual(call.kwargs['valid_until'], cutoff + STREAM_SEND_MARGIN_S)
 
     def test_short_task_command_may_reuse_a_frame_that_is_still_fresh(self):
         """短驱动不再要求「必须是全新帧」，只要这一帧还够新就允许继续。
@@ -963,7 +1217,7 @@ class TaskSceneTest(unittest.TestCase):
             link = self.run_with_pwm_target(short=False, vision_loss_s=.45, policy=policy,
                                             auto_resume=True, vision_frame_error="ValueError: invalid video frame")
         messages = [event.args[0] for event in report.call_args_list]
-        resumed = [message for message in messages if "自动恢复（第 1/" in message]
+        resumed = [message for message in messages if "自动恢复（第 1 次）" in message]
         self.assertEqual(len(resumed), 1)
         self.assertIn("clusters", resumed[0])
         self.assertIn("原计时继续", resumed[0])
@@ -973,8 +1227,8 @@ class TaskSceneTest(unittest.TestCase):
         actions = [event for event in link.method_calls if event[0] == "stream"]
         self.assertGreaterEqual(len(actions), 2)
 
-    def test_auto_resume_stops_retrying_after_its_cap(self):
-        """恢复后立刻又掉帧时不能无限自动恢复。"""
+    def test_auto_resume_keeps_retrying_with_backoff_instead_of_stopping_permanently(self):
+        """比赛全程无人干预：反复抖动恢复后不能永久停死，超过阈值后放慢退避继续自动恢复。"""
         policy = Mock(valid=True, phase="wall_push", reason="", route=None, short_motion=False,
                       stage="wall")
         policy.step.return_value = (67, 3, -4)
@@ -982,10 +1236,8 @@ class TaskSceneTest(unittest.TestCase):
             self.run_with_pwm_target(short=False, policy=policy, flapping=True)
         messages = [event.args[0] for event in report.call_args_list]
         resumes = [message for message in messages if "自动恢复（第" in message]
-        self.assertEqual(len(resumes), AUTO_RETRIES)
-        self.assertIn(f"{AUTO_RETRIES}/{AUTO_RETRIES}", resumes[-1])
-        # 用尽后只提示一次，不逐帧刷屏。
-        self.assertEqual(len([m for m in messages if "已用尽（" in m]), 1)
+        self.assertGreater(len(resumes), AUTO_RETRIES)
+        self.assertEqual([m for m in messages if "已用尽（" in m], [])
 
     def test_link_drop_reconnects_by_itself_and_then_resumes(self):
         """掉线后不等按 R：自动重连，重连成功后自动恢复，原 90 秒计时继续。"""
@@ -999,7 +1251,7 @@ class TaskSceneTest(unittest.TestCase):
                                      link_drop_at=2.0)
         messages = [event.args[0] for event in report.call_args_list]
         self.assertTrue(any("自动重连底盘" in message for message in messages))
-        self.assertTrue(any("自动恢复（第 1/" in message for message in messages))
+        self.assertTrue(any("自动恢复（第 1 次）" in message for message in messages))
         self.assertFalse(any("按 R 继续" in message for message in messages))
         dropped.close.assert_called_once()   # 重连前先把旧链路关掉
         fresh.start.assert_called_once()     # 新链路重新握手
@@ -1138,8 +1390,12 @@ class TaskSceneTest(unittest.TestCase):
                   if isinstance(call.args[1], str) and call.args[1].startswith("状态 ")]
         self.assertIn("状态 paused", states)
 
-    def test_no_duration_means_the_task_keeps_running_until_q(self):
-        """默认不限时：没有 --duration 时不能自己停在 90 秒。"""
+    def test_default_match_is_timed_collection(self):
+        args = build_parser().parse_args([])
+        self.assertEqual((args.duration, args.start_stage), (90., 'collect'))
+
+    def test_explicit_zero_duration_keeps_running_until_q(self):
+        """调试时传 --duration 0 保留不限时运行。"""
         policy = Mock(valid=True, phase="wall_push", reason="", route=None, short_motion=False,
                       stage="wall")
         policy.step.return_value = (67, 3, -4)
@@ -1154,7 +1410,7 @@ class TaskSceneTest(unittest.TestCase):
         messages = [event.args[0] for event in report.call_args_list]
         self.assertTrue(any("不限时" in message for message in messages))
 
-    def test_standby_reports_that_it_is_waiting_for_returned_blocks(self):
+    def test_standby_reports_opponent_parking(self):
         policy = Mock(valid=True, phase="standby", reason="", route=None,
                       short_motion=False, stage="standby", carrying=False)
         policy.step.return_value = (0, 0, 0)
@@ -1162,7 +1418,7 @@ class TaskSceneTest(unittest.TestCase):
         with patch("run_task.print") as report:
             self.run_with_pwm_target(short=False, policy=policy, run_for=5.0, link_override=link)
         messages = [event.args[0] for event in report.call_args_list]
-        self.assertTrue(any("当前未见己方红块，等待红块回流" in message for message in messages))
+        self.assertTrue(any("已在对方半区停车待机" in message for message in messages))
         link.stream.assert_not_called()
 
     def test_pause_cost_is_measured_and_reported_at_the_end(self):
@@ -1202,6 +1458,46 @@ class TaskSceneTest(unittest.TestCase):
         messages = [event.args[0] for event in report.call_args_list]
         self.assertTrue(any("手动恢复" in message and "累计暂停" in message
                             for message in messages))
+
+    def test_transient_stale_frame_holds_without_pausing_or_dropping_route(self):
+        """视觉偶尔超过 350 ms 几毫秒（但未超 STALE_PAUSE_S）只安全等待，不暂停丢路线。"""
+        policy = Mock(valid=True, phase="clusters_push", reason="", route=None,
+                      short_motion=False, wall_pulse=False, stage="clusters")
+        policy.step.return_value = (67, 3, -4)
+        diag = Mock(began=1.0)
+        # 在 1.50 s 后卡住画面 0.42 s（> 0.35 s MAX_AGE，但 < 0.85 s STALE_PAUSE_S）。
+        holds = tuple(round(1.50 + i * .03, 2) for i in range(14))
+        with patch("run_task.print") as report:
+            link = self.run_with_pwm_target(short=False, policy=policy, diagnostics=diag,
+                                            run_for=2.5, frame_holds=holds)
+        states = [call.args[1] for call in diag.add.call_args_list
+                  if isinstance(call.args[1], str) and call.args[1].startswith("状态 ")]
+        self.assertNotIn("状态 paused", states)
+        policy.drop_route.assert_not_called()
+        messages = [event.args[0] for event in report.call_args_list]
+        self.assertFalse(any("任务已暂停并请求停车" in m for m in messages))
+        self.assertGreater(link.stream.call_count, 5)
+
+    def test_routine_short_drive_transition_does_not_insert_extra_brake_stop(self):
+        """常规短驱动切换（非 wall_pulse）不再插刹车 STOP，保持运动连续流畅。"""
+        policy = Mock(valid=True, phase="clusters_transit", reason="", route=None,
+                      short_motion=False, wall_pulse=False, stage="clusters",
+                      complete=False, carrying=False, occluded_count=0,
+                      estimated_cargo_count=0, carry_reason="")
+        calls = [0]
+
+        def step(_now):
+            calls[0] += 1
+            policy.short_motion = calls[0] >= 2
+            return (67, 0, 0)
+
+        policy.step.side_effect = step
+        link = Mock(ready=True, error=None, busy=False, stream_outputs=(), connect_timeout_s=8.)
+        link.start = Mock()
+        with patch("run_task.print"):
+            self.run_with_pwm_target(short=False, policy=policy, link_override=link, run_for=1.25)
+        link.stop.assert_not_called()
+        self.assertGreaterEqual(link.stream.call_count, 3)
 
     def run_with_pwm_target(self, *, short, vision_loss_s=0., policy=None, vision_frame_error=None,
                             auto_resume=False, flapping=False, links=None, link_drop_at=None,
@@ -2068,6 +2364,119 @@ class WheelSlipDiagnosticsTest(unittest.TestCase):
         note = monitor.describe(monitor.update(duties, (5600, 5600, 400, 3200), now=2.0))
         self.assertIn("C被顶住", note)
         self.assertNotIn("A", note)
+
+
+class RunTaskAuditFixesTest(unittest.TestCase):
+    def test_pose_changed_too_fast_allows_real_turn_rate_and_rejects_large_jump(self):
+        prev = {"stamp": 1.0, "robot": (0., 0., 0.)}
+        self.assertFalse(pose_changed_too_fast({"stamp": 1.20, "robot": (0., 0., .56)}, prev))
+        self.assertFalse(pose_changed_too_fast({"stamp": 1.20, "robot": (0., 0., .65)}, prev))
+        self.assertTrue(pose_changed_too_fast({"stamp": 1.20, "robot": (0., 0., 1.57)}, prev))
+
+    def test_chassis_rearming_skips_policy_step_and_stop(self):
+        clock = Mock(return_value=1.0)
+        frame = np.zeros((32, 32, 3), np.uint8)
+        scene = dict(valid=True, robot=(0., -.2, 0.), stamp=1.0, home_side="blue",
+                     seam_bias=0., blocks=[], obstacles=[])
+        calib = SimpleNamespace(size=32, canvas_size=32, offset=0, field_mm=1200, margin_mm=0)
+        vision = Mock(camera=Mock(error=None), detector=None, error=None, rejected_label=None,
+                      home_side=None, display_latest=(scene, frame, "valid"))
+        step_times = []
+        policy = Mock(valid=True, phase="wall_push", reason="", route=None, short_motion=False,
+                      wall_pulse=False, stage="wall", complete=False, carrying=False,
+                      occluded_count=0, estimated_cargo_count=0, carry_reason="")
+        policy.step.side_effect = lambda now: step_times.append(now) or (67, 3, -4)
+        link = Mock(ready=True, error=None, busy=False, rearming=False, stream_outputs=(),
+                    connect_timeout_s=8.)
+        link.start = Mock()
+        keys = iter((-1, -1, ord(" ")) + (-1,) * 40 + (27,))
+
+        def read_key(_):
+            clock.return_value += .03
+            link.rearming = 1.40 <= clock.return_value < 1.65
+            vision.display_latest = ({**scene, "stamp": clock.return_value}, frame, "valid")
+            return next(keys)
+
+        with (patch("run_task.task_vision", return_value=vision),
+              patch("run_task.SweepPolicy", return_value=policy),
+              patch("run_task.ChassisLink", return_value=link),
+              patch("run_task.time.perf_counter", clock), patch("run_task.time.sleep"),
+              patch("run_task.TaskDiagnostics", return_value=Mock(began=1.0)),
+              patch("run_task.show_status_title"),
+              patch("run_task.print"),
+              patch.multiple(cv2, namedWindow=Mock(), resizeWindow=Mock(), imshow=Mock(),
+                             getWindowProperty=Mock(return_value=1), waitKey=Mock(side_effect=read_key),
+                             destroyAllWindows=Mock())):
+            self.assertEqual(run(SimpleNamespace(obstacles=True, duration=90., start_stage="clusters"),
+                                 calib, DriveConfig()), 0)
+
+        link.stop.assert_not_called()
+        self.assertFalse(any(1.40 <= t < 1.65 for t in step_times), step_times)
+        self.assertGreaterEqual(link.stream.call_count, 5)
+
+    def test_link_drop_keeps_auto_reconnecting_past_auto_retries(self):
+        clock = Mock(return_value=1.0)
+        frame = np.zeros((32, 32, 3), np.uint8)
+        scene = dict(valid=True, robot=(0., -.2, 0.), stamp=1.0, home_side="blue",
+                     seam_bias=0., blocks=[], obstacles=[])
+        calib = SimpleNamespace(size=32, canvas_size=32, offset=0, field_mm=1200, margin_mm=0)
+        vision = Mock(camera=Mock(error=None), detector=None, error=None, rejected_label=None,
+                      home_side=None, display_latest=(scene, frame, "valid"))
+        policy = Mock(valid=True, phase="wall_push", reason="", route=None, short_motion=False,
+                      wall_pulse=False, stage="wall", complete=False, carrying=False,
+                      occluded_count=0, estimated_cargo_count=0, carry_reason="")
+        policy.step.return_value = (67, 3, -4)
+
+        total_failures = AUTO_RETRIES + 2
+        links = []
+        for idx in range(total_failures + 1):
+            item = Mock(port="COM6", ready=(idx == 0 or idx == total_failures), error=None, busy=False,
+                        rearming=False, stream_outputs=(), connect_timeout_s=1.0)
+            item.start = Mock()
+            links.append(item)
+
+        def fail_or_succeed(link_obj, now):
+            idx = links.index(link_obj)
+            if 0 < idx < total_failures and link_obj.error is None:
+                link_obj.error = "设备超过 2.5 s 无应答，已放弃控制"
+
+        created = []
+
+        def make_chassis(*_args, **_kwargs):
+            obj = links[len(created)]
+            created.append(obj)
+            return obj
+
+        keys = iter((-1, -1, ord(" ")) + (-1,) * 2000 + (27,))
+
+        def read_key(_):
+            clock.return_value += .05
+            if clock.return_value >= 1.5 and links[0].error is None:
+                links[0].error = "设备超过 2.5 s 无应答，已放弃控制"
+                links[0].ready = False
+            if created:
+                fail_or_succeed(created[-1], clock.return_value)
+            vision.display_latest = ({**scene, "stamp": clock.return_value}, frame, "valid")
+            return next(keys)
+
+        with (patch("run_task.task_vision", return_value=vision),
+              patch("run_task.SweepPolicy", return_value=policy),
+              patch("run_task.ChassisLink", side_effect=make_chassis),
+              patch("run_task.time.perf_counter", clock), patch("run_task.time.sleep"),
+              patch("run_task.TaskDiagnostics", return_value=Mock(began=1.0)),
+              patch("run_task.show_status_title"),
+              patch("run_task.print") as report,
+              patch.multiple(cv2, namedWindow=Mock(), resizeWindow=Mock(), imshow=Mock(),
+                             getWindowProperty=Mock(return_value=1), waitKey=Mock(side_effect=read_key),
+                             destroyAllWindows=Mock())):
+            self.assertEqual(run(SimpleNamespace(obstacles=True, duration=90., start_stage="clusters"),
+                                 calib, DriveConfig()), 0)
+
+        messages = [event.args[0] for event in report.call_args_list]
+        self.assertEqual(len(created), total_failures + 1)
+        self.assertTrue(any(f"自动重连底盘 COM6（第 {total_failures} 次）" in m for m in messages))
+        self.assertFalse(any("已用尽" in m for m in messages))
+        self.assertGreaterEqual(links[-1].stream.call_count, 1)
 
 
 if __name__ == "__main__":
