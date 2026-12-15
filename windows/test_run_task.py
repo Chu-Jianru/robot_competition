@@ -1075,6 +1075,45 @@ class TaskSceneTest(unittest.TestCase):
         self.assertTrue(scene["valid"], reason)
         self.assertEqual(scene["obstacles"], [])
 
+    def test_obstacles_precomputed_floor_matches_full_scan_and_preserves_silhouette_coords(self):
+        """ROI 裁剪与复用蓝黄底板掩膜必须输出完全一致的障碍物位置、方向与全画布轮廓。"""
+        from field_vision import HSV, _obstacles, find_seam, rectified_floor_border
+        cv2.rectangle(self.image, (600, 380), (700, 460), (35, 40, 45), -1)
+        view = self.calib.warp_bleed(self.image)
+        hsv = cv2.cvtColor(view, cv2.COLOR_BGR2HSV)
+        off = self.calib.offset
+        off_i = int(round(off))
+        field_hsv = hsv[off_i:off_i + self.calib.size, off_i:off_i + self.calib.size]
+        blue = cv2.inRange(field_hsv, *HSV["blue"])
+        yellow = cv2.inRange(field_hsv, *HSV["yellow"])
+        seam = find_seam(blue, yellow) or self.calib.seam_px
+        border = rectified_floor_border(field_hsv, blue, yellow)
+        metres = self.calib.mm_per_px / 1000.
+        centred = np.array([[metres, 0., -.6], [0., -metres, .6], [0., 0., 1.]])
+        homography = centred @ (self.calib.homography() @ np.linalg.inv(self.calib.canvas_homography()))
+        floor_src = np.rint(border + off)
+        floor_mask = cv2.bitwise_or(blue, yellow)
+
+        shapes_full, sil_full = [], []
+        pts_full, ext_full = _obstacles(
+            hsv, homography, floor_src, 0., (0., -.2, 0.),
+            floor_seam_px=seam + off, shapes=shapes_full, silhouettes=sil_full,
+        )
+        shapes_fast, sil_fast = [], []
+        pts_fast, ext_fast = _obstacles(
+            hsv, homography, floor_src, 0., (0., -.2, 0.),
+            floor_seam_px=seam + off, shapes=shapes_fast, silhouettes=sil_fast,
+            precomputed_floor=floor_mask, precomputed_floor_offset=(off_i, off_i),
+        )
+        self.assertEqual(pts_fast, pts_full)
+        self.assertEqual(ext_fast, ext_full)
+        self.assertEqual(shapes_fast, shapes_full)
+        self.assertEqual(len(sil_fast), len(sil_full))
+        self.assertGreater(len(sil_full), 0)
+        for full_contour, fast_contour in zip(sil_full, sil_fast):
+            self.assertEqual(fast_contour.dtype, full_contour.dtype)
+            self.assertTrue(np.array_equal(fast_contour, full_contour))
+
     def test_yellow_start_maps_to_the_same_planner_orientation(self):
         blue_start, _, _ = observe(self.image, self.calib, 4., home_side=None)
         self.assertEqual(blue_start["home_side"], "blue")
@@ -1498,6 +1537,97 @@ class TaskSceneTest(unittest.TestCase):
             self.run_with_pwm_target(short=False, policy=policy, link_override=link, run_for=1.25)
         link.stop.assert_not_called()
         self.assertGreaterEqual(link.stream.call_count, 3)
+
+    def _run_prestart_script(self, script):
+        """Drive `run()` through a scripted sequence of (at_time, scene_updates, key) steps."""
+        clock = Mock(return_value=script[0][0])
+        frame = np.zeros((32, 32, 3), np.uint8)
+        base_scene = dict(valid=True, robot=(0., -.2, 0.), stamp=script[0][0],
+                          home_side="blue", seam_bias=0., blocks=[], obstacles=[])
+        calib = SimpleNamespace(size=32, canvas_size=32, offset=0, field_mm=1200, margin_mm=0)
+        initial_scene = {**base_scene, **script[0][1]}
+        vision = Mock(camera=Mock(error=None), detector=None, error=None, rejected_label=None,
+                      home_side=None, display_latest=(initial_scene, frame, "vision ready"))
+        policy = Mock(valid=True, phase="collect", reason="", route=None, short_motion=False,
+                      wall_pulse=False, stage="collect", complete=False, carrying=False,
+                      estimated_cargo_count=0, carry_reason="")
+        policy.step.return_value = (0, 0, 0)
+        link = Mock(ready=True, error=None, busy=False, stream_outputs=(),
+                    connect_timeout_s=8., caps_from_cache=False)
+        link.start = Mock()
+        diag = Mock(began=script[0][0])
+        step = [0]
+
+        def read_key(_):
+            step[0] += 1
+            if step[0] >= len(script):
+                return 27
+            at_time, updates, key = script[step[0]]
+            clock.return_value = at_time
+            if updates is not None:
+                new_scene = {**base_scene, **updates}
+                label = "vision ready" if new_scene.get("valid") else updates.get("label", f"ID {TAG_ID}: no_marker")
+                vision.display_latest = (new_scene, frame, label)
+            return key
+
+        with (patch("run_task.task_vision", return_value=vision),
+              patch("run_task.SweepPolicy", return_value=policy),
+              patch("run_task.ChassisLink", return_value=link),
+              patch("run_task.time.perf_counter", clock), patch("run_task.time.sleep"),
+              patch("run_task.TaskDiagnostics", return_value=diag),
+              patch("run_task.show_status_title"),
+              patch("run_task.print") as report,
+              patch.multiple(cv2, namedWindow=Mock(), resizeWindow=Mock(), imshow=Mock(),
+                             getWindowProperty=Mock(return_value=1), waitKey=Mock(side_effect=read_key),
+                             destroyAllWindows=Mock())):
+            self.assertEqual(run(SimpleNamespace(obstacles=True, duration=90., start_stage="collect"),
+                                 calib, DriveConfig()), 0)
+        states = [call.args[1] for call in diag.add.call_args_list
+                  if isinstance(call.args[1], str) and call.args[1].startswith("状态 ")]
+        messages = [event.args[0] for event in report.call_args_list]
+        return states, messages
+
+    def test_slow_stationary_frames_reach_ready_and_start_without_deadlock(self):
+        """慢帧场景（帧间隔约 0.21 s，帧间短暂越过 0.35 s）在车静止时仍能凑齐 3 帧发车。"""
+        script = [
+            (1.20, {"stamp": 1.01}, -1),
+            (1.38, None, -1),
+            (1.41, {"stamp": 1.22}, -1),
+            (1.59, None, -1),
+            (1.62, {"stamp": 1.43}, -1),
+            (1.65, None, ord(" ")),
+            (1.68, None, 27),
+        ]
+        states, messages = self._run_prestart_script(script)
+        self.assertIn("状态 ready", states)
+        self.assertIn("状态 starting", states)
+        self.assertFalse(any("发车未接受" in m for m in messages))
+
+    def test_prestart_tag_loss_and_long_stall_reset_stable_and_block_start(self):
+        """发车前真丢 Tag 或卡死 >= STALE_PAUSE_S 仍须清零稳定计数并拦截空格。"""
+        tag_loss_script = [
+            (1.10, {"stamp": 1.00}, -1),
+            (1.20, {"stamp": 1.10}, -1),
+            (1.30, {"stamp": 1.20, "valid": False, "robot": None}, -1),
+            (1.40, {"stamp": 1.30}, -1),
+            (1.43, None, ord(" ")),
+            (1.46, None, 27),
+        ]
+        states_loss, msgs_loss = self._run_prestart_script(tag_loss_script)
+        self.assertNotIn("状态 starting", states_loss)
+        self.assertTrue(any("发车未接受" in m for m in msgs_loss))
+
+        stall_script = [
+            (1.10, {"stamp": 1.00}, -1),
+            (1.20, {"stamp": 1.10}, -1),
+            (2.10, None, -1),
+            (2.13, {"stamp": 2.10}, -1),
+            (2.16, None, ord(" ")),
+            (2.19, None, 27),
+        ]
+        states_stall, msgs_stall = self._run_prestart_script(stall_script)
+        self.assertNotIn("状态 starting", states_stall)
+        self.assertTrue(any("发车未接受" in m for m in msgs_stall))
 
     def run_with_pwm_target(self, *, short, vision_loss_s=0., policy=None, vision_frame_error=None,
                             auto_resume=False, flapping=False, links=None, link_drop_at=None,

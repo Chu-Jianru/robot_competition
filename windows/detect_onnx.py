@@ -83,6 +83,8 @@ def letterbox(image, size):
     """Resize keeping ratio and pad to `size` (w, h); returns (image, ratio, pad)."""
     target_w, target_h = size
     height, width = image.shape[:2]
+    if width == target_w and height == target_h:
+        return image, 1.0, (0, 0)
     ratio = min(target_w / width, target_h / height)
     new_w, new_h = max(1, int(round(width * ratio))), max(1, int(round(height * ratio)))
     resized = cv2.resize(image, (new_w, new_h), interpolation=cv2.INTER_LINEAR)
@@ -93,9 +95,18 @@ def letterbox(image, size):
     return canvas, ratio, (pad_x, pad_y)
 
 
-def to_input(padded):
-    tensor = padded[:, :, ::-1].transpose(2, 0, 1).astype(np.float32) / 255.0
-    return tensor[None, ...]
+def to_input(padded, out=None):
+    """Convert HWC BGR uint8 image to NCHW RGB float32 tensor in [0, 1]."""
+    height, width = padded.shape[:2]
+    expected_shape = (1, 3, height, width)
+    if out is None or out.shape != expected_shape or out.dtype != np.float32:
+        out = np.empty(expected_shape, np.float32)
+    b, g, r = cv2.split(padded)
+    scale = np.float32(1.0 / 255.0)
+    np.multiply(r, scale, out=out[0, 0])
+    np.multiply(g, scale, out=out[0, 1])
+    np.multiply(b, scale, out=out[0, 2])
+    return out
 
 
 def decode(prediction, conf_thres: float, num_classes: int = 1):

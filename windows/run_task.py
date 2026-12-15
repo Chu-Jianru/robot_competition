@@ -673,9 +673,10 @@ def observe(image, calib, stamp, stats=None, detector=None, *, home_side="blue",
     off = calib.offset
     hsv = cv2.cvtColor(view, cv2.COLOR_BGR2HSV)
     off_i = int(round(off))
-    if (abs(off - off_i) < 1e-6 and 0 <= off_i
-            and off_i + calib.size <= hsv.shape[0]
-            and off_i + calib.size <= hsv.shape[1]):
+    aligned_floor = (abs(off - off_i) < 1e-6 and 0 <= off_i
+                     and off_i + calib.size <= hsv.shape[0]
+                     and off_i + calib.size <= hsv.shape[1])
+    if aligned_floor:
         field_hsv = hsv[off_i:off_i + calib.size, off_i:off_i + calib.size]
     else:
         field_hsv = cv2.cvtColor(calib.warp(image), cv2.COLOR_BGR2HSV)
@@ -812,13 +813,16 @@ def observe(image, calib, stamp, stats=None, detector=None, *, home_side="blue",
         canvas_to_field = calib.homography() @ np.linalg.inv(calib.canvas_homography())
         canvas_homography = centred @ canvas_to_field
         shapes, silhouettes = [], []
+        floor_mask = cv2.bitwise_or(blue, yellow) if aligned_floor else None
         positions, extents = _obstacles(hsv, canvas_homography, np.rint(border + off), bias, robot,
                                         robot_outline_px=outline,
                                         robot_outline_pad_px=outline_pad,
                                         floor_seam_px=seam + off,
                                         own_evidence_region=own_region,
                                         block_contours=(block.contour for block in unique),
-                                        shapes=shapes, silhouettes=silhouettes)
+                                        shapes=shapes, silhouettes=silhouettes,
+                                        precomputed_floor=floor_mask,
+                                        precomputed_floor_offset=(off_i, off_i))
         if silhouettes:
             ground_blocks = [block for block in unique
                              if not on_opponent_chassis(block, silhouettes, calib.mm_per_px)]
@@ -1358,6 +1362,9 @@ def port_candidates(configured):
 
 
 def run(args, calib, drive):
+    # 混合架构笔记本（P/E 核）上 OpenCV 默认按逻辑核数开到 20–32 个线程，反而抢占调度并放大抖动。
+    if cv2.getNumThreads() > 8:
+        cv2.setNumThreads(8)
     # Python 3.12 on this Windows host measures monotonic() in 15.6 ms ticks.
     # Share the finer clock across frame stamps, planning and serial deadlines.
     clock = time.perf_counter
@@ -1517,7 +1524,10 @@ def run(args, calib, drive):
                     policy = SweepPolicy(duration=duration, start_stage=start_stage)
                     policy_side = side
                 if not running and can_start(scene):
-                    contiguous = fresh(last_scene, now)
+                    # 视觉耗时偏高时（如平衡电源下 160–200 ms），两帧之间主循环时钟可能短暂
+                    # 越过 MAX_AGE；只要相邻有效帧间隔仍在 STALE_PAUSE_S 内，就连续累计稳定帧。
+                    contiguous = (last_scene is not None and last_scene.get("valid")
+                                  and 0. < scene["stamp"] - last_scene["stamp"] <= STALE_PAUSE_S)
                     steady = (contiguous
                               and scene["home_side"] == last_scene["home_side"]
                               and math.dist(scene["robot"][:2], last_scene["robot"][:2]) < .01
@@ -1608,9 +1618,13 @@ def run(args, calib, drive):
                 link_connect_deadline = clock() + link.connect_timeout_s
                 link_problem = None
                 link_detail = "等待底盘握手。"
-            if not valid:
+            transient_prestart_stale = (not running and not valid and not vision_problem
+                                        and label == "vision stale"
+                                        and scene is not None and scene.get("valid")
+                                        and now - scene["stamp"] < STALE_PAUSE_S)
+            if not valid and not transient_prestart_stale:
                 stable = 0
-            usable = valid and now - scene["stamp"] < MAX_AGE - STREAM_RESERVE
+            usable = valid
             ready = usable and stable >= STABLE_FRAMES and (
                 link is None or not link_problem and link.ready and not link.busy
                 and not link_rearming)

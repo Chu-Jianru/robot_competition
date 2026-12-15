@@ -503,9 +503,10 @@ def _component_slice(bounds, padding, shape):
 
 def _remove_floor_glare(hsv, unknown, seam_px, kernel, *, radius_px=None):
     """Remove floor-coloured halos while retaining solid, neutral regions."""
-    highlight = (_mask(hsv, (0, 0, 245), (180, 30, 255)) != 0) & (unknown != 0)
-    if not highlight.any():
+    highlight_mask = cv2.bitwise_and(unknown, _mask(hsv, (0, 0, 245), (180, 30, 255)))
+    if not cv2.countNonZero(highlight_mask):
         return unknown
+    highlight = highlight_mask != 0
 
     count, labels, stats, _ = cv2.connectedComponentsWithStats(unknown)
     area = stats[:, cv2.CC_STAT_AREA]
@@ -598,7 +599,10 @@ def _obstacles(hsv, homography, field_src, bias: float, robot_xy, *,
                robot_outline_px=None, robot_outline_pad_px=0,
                floor_seam_px=None, own_evidence_region=None,
                block_contours=(), shapes: Optional[List] = None,
-               silhouettes: Optional[List] = None) -> Tuple[List[Point], List[Point]]:
+               silhouettes: Optional[List] = None,
+               precomputed_floor: Optional[np.ndarray] = None,
+               precomputed_floor_offset: Tuple[int, int] = (0, 0),
+               exclude_sim_markers: bool = True) -> Tuple[List[Point], List[Point]]:
     """场地里比物块大、又不是红块和己方色标的物体。车自己身上的绿色和灰铲不算。
 
     所有像素参数（`hsv`、`field_src`、`robot_outline_px`、`own_evidence_region`、
@@ -609,56 +613,94 @@ def _obstacles(hsv, homography, field_src, bias: float, robot_xy, *,
     轮廓自身朝向与沿该朝向的半宽高，供可视化画贴合车体的旋转矩形使用。
     `silhouettes` 收集同一批已通过车体检查的原始轮廓，坐标仍为像素。
     """
+    if shapes is not None:
+        shapes.clear()
+    if silhouettes is not None:
+        silhouettes.clear()
     height, width = hsv.shape[:2]
-    inside = np.zeros((height, width), np.uint8)
-    cv2.fillConvexPoly(inside, np.asarray(field_src, np.int32), 255)
-    known = _mask(hsv, *HSV["blue"])
-    for name in ("yellow", "red_lo", "red_hi", "magenta", "cyan"):
-        known = cv2.bitwise_or(known, _mask(hsv, *HSV[name]))
+    poly = np.asarray(field_src, np.int32)
+    rx, ry, rw, rh = cv2.boundingRect(poly)
+    rx0, ry0 = max(0, rx), max(0, ry)
+    rx1, ry1 = min(width, rx + rw), min(height, ry + rh)
+    if rx1 <= rx0 or ry1 <= ry0:
+        return [], []
+    roi_shift = np.array([rx0, ry0], np.int32)
+    sub_hsv = hsv[ry0:ry1, rx0:rx1]
+    sub_h, sub_w = sub_hsv.shape[:2]
+    sub_homography = homography @ np.array([[1.0, 0.0, float(rx0)],
+                                            [0.0, 1.0, float(ry0)],
+                                            [0.0, 0.0, 1.0]], dtype=np.float64)
+    inside = np.zeros((sub_h, sub_w), np.uint8)
+    cv2.fillConvexPoly(inside, poly - roi_shift, 255)
+    extra_colours = ("red_lo", "red_hi", "magenta", "cyan") if exclude_sim_markers else ("red_lo", "red_hi")
+    ox, oy = precomputed_floor_offset
+    if (precomputed_floor is not None
+            and rx0 >= ox and ry0 >= oy
+            and rx1 <= ox + precomputed_floor.shape[1]
+            and ry1 <= oy + precomputed_floor.shape[0]):
+        known = precomputed_floor[ry0 - oy:ry1 - oy, rx0 - ox:rx1 - ox].copy()
+        for name in extra_colours:
+            known = cv2.bitwise_or(known, _mask(sub_hsv, *HSV[name]))
+    else:
+        known = _mask(sub_hsv, *HSV["blue"])
+        for name in ("yellow", *extra_colours):
+            known = cv2.bitwise_or(known, _mask(sub_hsv, *HSV[name]))
     other = cv2.bitwise_and(inside, cv2.bitwise_not(known))
     for contour in block_contours:
-        cv2.fillPoly(other, [np.rint(contour).astype(np.int32)], 0)
+        cv2.fillPoly(other, [np.rint(contour).astype(np.int32) - roi_shift], 0)
     if robot_outline_px is not None:
-        outline = np.rint(robot_outline_px).astype(np.int32)
+        outline = np.rint(robot_outline_px).astype(np.int32) - roi_shift
         cv2.fillPoly(other, [outline], 0)
         if robot_outline_pad_px:
             cv2.polylines(other, [outline], True, 0, 2 * robot_outline_pad_px)
     elif robot_xy is not None:
         # 仅擦掉自身投影，而不是把距车心16cm内的整个对手轮廓丢弃。
-        rx, ry, yaw = robot_xy
+        rx_w, ry_w, yaw = robot_xy
         c, s = np.cos(yaw), np.sin(yaw)
-        footprint = np.float32([(rx+c*fx-s*fy, ry+s*fx+c*fy+bias)
+        footprint = np.float32([(rx_w+c*fx-s*fy, ry_w+s*fx+c*fy+bias)
                                 for fx, fy in [(-.065,-.090),(.100,-.090),(.100,.090),(-.065,.090)]])
-        polygon = image_to_world(np.linalg.inv(homography), footprint).astype(np.int32)
+        polygon = image_to_world(np.linalg.inv(sub_homography), footprint).astype(np.int32)
         cv2.fillConvexPoly(other, polygon, 0)
     kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
     other = cv2.morphologyEx(other, cv2.MORPH_OPEN, kernel)
+    if not cv2.countNonZero(other):
+        return [], []
     dark_core = None
     if floor_seam_px is not None:
-        m_per_px = max(1e-9, float(np.hypot(homography[0, 0], homography[1, 0]))
-                       / max(1e-9, abs(float(homography[2, 2]))))
-        other = _remove_floor_glare(hsv, other, floor_seam_px, kernel, radius_px=.010 / m_per_px)
+        m_per_px = max(1e-9, float(np.hypot(sub_homography[0, 0], sub_homography[1, 0]))
+                       / max(1e-9, abs(float(sub_homography[2, 2]))))
+        other = _remove_floor_glare(sub_hsv, other, floor_seam_px - ry0, kernel, radius_px=.010 / m_per_px)
+        if not cv2.countNonZero(other):
+            return [], []
         # On the rectified field, a car has solid dark structure outside the
         # own-car mask. Glare, even where it crosses the seam or touches a
         # red block, rarely contains a dark patch 20 mm across.
         diameter = max(1, 2 * round(.010 / m_per_px) + 1)
         core_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (diameter, diameter))
-        dark = cv2.bitwise_and(other, cv2.inRange(hsv, (0, 0, 0), (180, 255, 144)))
-        dark_core = cv2.erode(dark, core_kernel, borderType=cv2.BORDER_CONSTANT, borderValue=0)
+        dark = cv2.bitwise_and(other, cv2.threshold(sub_hsv[:, :, 2], 144, 255, cv2.THRESH_BINARY_INV)[1])
+        nz = cv2.findNonZero(dark)
+        if nz is None:
+            return [], []
+        dark_core = np.zeros_like(dark)
+        dx, dy, dw, dh = cv2.boundingRect(nz)
+        pad = diameter // 2
+        ex0, ey0 = max(0, dx - pad), max(0, dy - pad)
+        ex1, ey1 = min(sub_w, dx + dw + pad), min(sub_h, dy + dh + pad)
+        dark_core[ey0:ey1, ex0:ex1] = cv2.erode(
+            dark[ey0:ey1, ex0:ex1], core_kernel, borderType=cv2.BORDER_CONSTANT, borderValue=0)
         if own_evidence_region is not None:
             # A residual wheel, chassis edge or its shadow can sit beyond the
             # oriented mask. Require independent evidence outside the tag's
             # reach before accepting a nearby candidate.
             center, radius = own_evidence_region
-            cv2.circle(dark_core, center, radius, 0, cv2.FILLED)
+            cv2.circle(dark_core, (center[0] - rx0, center[1] - ry0), radius, 0, cv2.FILLED)
     else:
-        other = _remove_specular_glare(hsv, other)
+        other = _remove_specular_glare(sub_hsv, other)
     points = []
     extents = []
     angles = []
-    if silhouettes is not None:
-        silhouettes.clear()
-    for blob in _blobs(other, homography, 0.035, 0.40, min_area_px=45.0, required_pixels=dark_core):
+    contour_offset = np.array([[[rx0, ry0]]], dtype=np.int32)
+    for blob in _blobs(other, sub_homography, 0.035, 0.40, min_area_px=45.0, required_pixels=dark_core):
         x, y = blob["xy"]
         y -= bias
         points.append((x, y))
@@ -669,9 +711,8 @@ def _obstacles(hsv, homography, field_src, bias: float, robot_xy, *,
         # Narrow dark strips can be inner rails or shadows from the field edge.
         # Keep their obstacle status, but require a wider body before filtering red at its edge.
         if silhouettes is not None and short_half >= .0275:
-            silhouettes.append(blob["contour"])
+            silhouettes.append(blob["contour"] + contour_offset if (rx0 or ry0) else blob["contour"])
     if shapes is not None:
-        shapes.clear()
         shapes.extend(angles)
     return points, extents
 

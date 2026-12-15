@@ -52,6 +52,7 @@ class OnnxBlockDetector:
         self.session = ort.InferenceSession(str(path), providers=providers)
         self.input_name = self.session.get_inputs()[0].name
         self.imgsz = (int(imgsz[0]), int(imgsz[1]))
+        self._input_buf = np.empty((1, 3, self.imgsz[1], self.imgsz[0]), np.float32)
         self.conf, self.iou = float(conf), float(iou)
         self.low_conf = min(self.conf, float(low_conf))
         active = self.session.get_providers()
@@ -67,7 +68,7 @@ class OnnxBlockDetector:
         if image is None or image.size == 0:
             return []
         padded, ratio, pad = letterbox(image, self.imgsz)
-        output = self.session.run(None, {self.input_name: to_input(padded)})[0]
+        output = self.session.run(None, {self.input_name: to_input(padded, out=self._input_buf)})[0]
         boxes, scores = decode(output, self.low_conf)
         if len(boxes) == 0:
             return []
